@@ -15,11 +15,15 @@ Sources
    Baa corporate bond, real estate, gold.
    https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datafile/histretSP.html
 
-2. multpl.com (Robert Shiller's CPI series) -- CPI-U (all items, NSA), monthly:
-   used to derive calendar-year (Dec->Dec) inflation. The SAME BLS CPIAUCNS series
-   FRED publishes; multpl serves it without FRED's Akamai bot-tarpitting of
-   non-browser clients (which hangs urllib on some TLS stacks).
-   https://www.multpl.com/cpi/table/by-month
+2. Robert Shiller's monthly workbook (shillerdata.com, ie_data.xls; see
+   shiller.py) -- CPI-U (all items, NSA, as published by the BLS), monthly, for
+   calendar-year (Dec->Dec) inflation; and January prices, December dividend
+   yields and January 10-year yields for the 1871-1927 reconstruction. Until
+   November 2026 these came from multpl.com, which republished this workbook and
+   then went offline.
+
+3. The BLS's own API -- the newest CPI-U months, to confirm Shiller's newest
+   December and to cross-check recent inflation (optional; never blocks).
 
 Outputs
 -------
@@ -31,6 +35,9 @@ Usage
 -----
   python3 fetch_data.py            # use cached downloads if present, else fetch
   python3 fetch_data.py --refresh  # force re-download from the network
+  python3 fetch_data.py --refresh --accept-history-change
+                                   # a deliberate method change: let already-shipped
+                                   # years change (commit the regenerated data with it)
 """
 
 import json
@@ -43,34 +50,21 @@ import urllib.request
 from datetime import date
 from html.parser import HTMLParser
 
-import xls  # local, stdlib-only reader for Shiller's legacy .xls workbook
+import shiller  # local: finds, reads and checks Robert Shiller's workbook (via xls.py)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 CACHE = os.path.join(HERE, ".cache")
 
 DAM_URL = "https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datafile/histretSP.html"
-# CPI-U (all items, NSA), monthly, from multpl's Shiller series -- the SAME BLS
-# CPIAUCNS series FRED publishes (verified: Dec->Dec inflation matches FRED to
-# <0.003pp across 1929-2025, when checked). We source it here rather than from FRED because
-# FRED's Akamai edge TARPITS non-browser TLS clients (it accepts the connection
-# then never replies -> read timeout), whereas multpl serves it reliably; the
-# sibling fetch_cape.py already pulls this exact page every day.
-CPI_URL = "https://www.multpl.com/cpi/table/by-month"
+# Inflation and the pre-1928 history come from Robert Shiller's workbook, read by
+# shiller.py. (FRED carries the same CPI-U series, but its Akamai edge TARPITS
+# non-browser TLS clients: it accepts the connection, then never replies.)
 
-# Pre-1928 extension (Robert Shiller's long history, served as clean HTML by
-# multpl.com). We reconstruct annual nominal total returns from these because
-# Shiller's own file is binary .xls (unparseable without a third-party lib).
-# Note: price is nominal but multpl's *dividend* column is inflation-adjusted,
-# so we use the dividend-YIELD page (a pure D/P ratio, identical nominal/real).
+# Pre-1928 extension: annual nominal total returns reconstructed from Shiller's
+# long monthly history (see extension_inputs for exactly which months).
 EXT_FIRST = 1871           # earliest reconstructed year
 EXT_LAST = 1927            # Damodaran takes over at 1928
-MULTPL = {
-    "price":  "https://www.multpl.com/s-p-500-historical-prices/table/by-year",
-    "yield":  "https://www.multpl.com/s-p-500-dividend-yield/table/by-year",
-    "cpi":    "https://www.multpl.com/cpi/table/by-year",
-    "tnx":    "https://www.multpl.com/10-year-treasury-rate/table/by-year",
-}
 
 # Map the Damodaran return columns we keep -> their column index + a header
 # substring we assert against, so a silent layout change fails loudly.
@@ -88,7 +82,7 @@ CORE = ("stocks", "bonds", "cash")  # must be fully populated for every year
 
 # --- fetch hardening (may run unattended from cron; treat the network and the
 # --- local machine as hostile) -------------------------------------------------
-MAX_FETCH_BYTES = 8 * 1024 * 1024  # sources are <1 MB; refuse a streaming-DoS response
+MAX_FETCH_BYTES = 8 * 1024 * 1024  # largest source is Shiller's ~1.7 MB workbook; refuse a streaming-DoS response
 
 # Honest, non-browser User-Agent. Do NOT impersonate a browser ("Mozilla/..."):
 # FRED's Akamai edge TARPITS such requests (accepts the TLS connection, then never
@@ -222,57 +216,54 @@ def parse_damodaran(html):
     return years, series
 
 
-_MONTHS = {m: i + 1 for i, m in enumerate(
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])}
+# A December CPI-U level is one published number. Shiller copies the BLS's
+# figure to three decimals, so a final value matches it to about 0.0003%.
+CPI_CONFIRM_TOL = 0.0001   # 0.01%
 
 
-def parse_cpi(text):
-    """multpl 'CPI by-month' HTML table -> {year: Dec->Dec inflation rate}, using
-    each year's DECEMBER index level (the calendar-year inflation convention, same
-    as the old FRED path)."""
-    p = TableParser()
-    p.feed(text)
+def december_cpi(wb, bls=None):
+    """{year: December CPI-U level}, final values only.
+
+    A December counts once it is older than Shiller's provisional rows (see
+    shiller.PROVISIONAL_ROWS), or as soon as the BLS's own published figure
+    confirms it. The second route lets a new year in each January -- once the
+    BLS has published December and Shiller's next upload carries it -- instead
+    of waiting three months for the row to age. A December that is neither is
+    left out, and the year it closes waits; currency_check() says so on the
+    site if that runs past February.
+    """
+    final = set(shiller.final_months(wb))
     dec = {}
-    for r in p.rows:
-        if len(r) < 2:
+    for (y, m), v in wb["cpi"].items():
+        if m != 12:
             continue
-        m = re.match(r"([A-Z][a-z]{2})\s+\d{1,2},\s+(\d{4})", r[0])
-        if not m or _MONTHS.get(m.group(1)) != 12:
-            continue
-        try:
-            val = float(r[1].replace(",", "").replace("$", "").strip())
-        except ValueError:
-            continue
-        yr = int(m.group(2))
-        if math.isfinite(val) and yr not in dec:  # table is newest-first; keep newest
-            dec[yr] = val
-    infl = {}
-    for y in dec:
-        if dec.get(y - 1):
-            infl[y] = round(dec[y] / dec[y - 1] - 1.0, 6)
-    return infl
+        if (y, m) in final:
+            dec[y] = v
+        elif bls and (y, 12) in bls and abs(v / bls[(y, 12)] - 1) <= CPI_CONFIRM_TOL:
+            dec[y] = v
+    return dec
 
 
-def multpl_series(text):
-    """Parse a multpl.com 'by year' HTML table -> {year: float}, keeping the
-    Jan-1 (earliest-listed) value per year."""
-    p = TableParser()
-    p.feed(text)
-    out = {}
-    for r in p.rows:
-        if len(r) < 2:
-            continue
-        m = re.search(r"(18[6-9]\d|19\d\d|20\d\d)", r[0])
-        if not m:
-            continue
-        v = r[1].replace(",", "").replace("%", "").replace("$", "").strip()
-        try:
-            val = float(v)
-        except ValueError:
-            continue
-        if math.isfinite(val):  # see parse_pct: keep non-finite poison out of the JS
-            out[int(m.group(1))] = val  # later (Jan 1) row overwrites a partial current-year row
-    return out
+def dec_dec_inflation(dec):
+    """{year: Dec->Dec inflation} for each year whose December and the one before are known."""
+    return {y: round(dec[y] / dec[y - 1] - 1.0, 6) for y in dec if y - 1 in dec}
+
+
+def extension_inputs(wb):
+    """The yearly inputs build_extension() and crosscheck() take, from the same
+    months multpl's yearly tables held (checked cell by cell against its last
+    downloads before the switch):
+      price, cpi, tnx -- JANUARY of each year, where the year's holding starts;
+      dyield          -- D/P in DECEMBER of the same year (multpl's yield rows
+                         were dated Dec 31): the year's dividends per dollar of
+                         the year-end price.
+    Only final months are used; the reconstruction never reaches the newest rows.
+    """
+    final = set(shiller.final_months(wb))
+    jan = lambda s: {y: v for (y, m), v in s.items() if m == 1 and (y, m) in final}
+    dyield = {y: d / wb["price"][(y, m)] * 100.0
+              for (y, m), d in wb["dividend"].items() if m == 12 and (y, m) in final}
+    return jan(wb["price"]), dyield, jan(wb["cpi"]), jan(wb["gs10"])
 
 
 def bond_total_return(y0, y1, maturity=10):
@@ -300,7 +291,9 @@ def build_extension(price, dyield, cpi, tnx):
 
 def crosscheck(price, dyield, cpi, tnx, years, series, infl):
     """Guard: the SAME reconstruction must approximate Damodaran on overlap years.
-    If multpl ever changes units/format, this fails loudly instead of shipping junk."""
+    If the workbook ever changes units or meaning, this fails loudly instead of
+    shipping junk. (Loosely: it compares January-to-January approximations with
+    calendar-year totals. history_unchanged() is the tight check.)"""
     errs = {"stocks": [], "bonds": [], "inflation": []}
     for y in (1928, 1955, 1974, 1990, 2000, 2008, 2019, 2024):
         if y not in years or y + 1 not in price:
@@ -323,13 +316,13 @@ def crosscheck(price, dyield, cpi, tnx, years, series, infl):
 # Published Dec-to-Dec CPI-U (all items, NSA) as released by the BLS, hand
 # transcribed. These are ground truth this pipeline does NOT download.
 #
-# Why they matter: crosscheck() already compares multpl's by-year CPI page
-# against its by-month one, but BOTH come from multpl -- if that site served a
-# wrong or rebased series, the two pages would agree with each other and the
-# check would pass while we shipped bad inflation. Inflation is load-bearing
-# here (every "today's dollars" figure divides by it), so it gets an anchor
-# that is independent of the source. Tolerance is 0.15pp because the published
-# rates are rounded to 0.1pp and our value comes from dividing index levels.
+# Why they matter: crosscheck() compares January CPI against December CPI, but
+# BOTH come from the same workbook -- if it carried a wrong or rebased series,
+# the two would agree with each other and the check would pass while we
+# shipped bad inflation. Inflation is load-bearing here (every "today's
+# dollars" figure divides by it), so it gets an anchor that is independent of
+# the source. Tolerance is 0.15pp because the published rates are rounded to
+# 0.1pp and our value comes from dividing index levels.
 CPI_ANCHORS = {
     1974: 0.123,   # oil shock
     1979: 0.133,   # peak of the Great Inflation
@@ -343,44 +336,60 @@ CPI_ANCHOR_TOL = 0.0015
 
 
 # The BLS's own public API for CUUR0000SA0 -- CPI-U, all items, NSA: the exact
-# series multpl republishes, straight from the agency that computes it. v1 needs
-# no key and ignores date ranges, returning roughly the last three years; that
-# is the right window anyway, since a rebase or a scrape/format break upstream
-# shows up in the newest data first. Verified reachable with plain urllib (FRED,
-# which we abandoned, tarpits it).
+# series Shiller's workbook carries, straight from the agency that computes it.
+# v1 needs no key and ignores date ranges, returning roughly the last three
+# years; that is the right window anyway, since the workbook's provisional rows,
+# a rebase, or a format break upstream all show up in the newest data first.
+# Verified reachable with plain urllib (FRED, which we abandoned, tarpits it).
 BLS_URL = "https://api.bls.gov/publicAPI/v1/timeseries/data/CUUR0000SA0"
-BLS_TOL = 0.002  # 0.2pp: index levels get revised/rounded; only flag real drift
+# 0.05pp. A final CPI-U level is the same published number in both sources (the
+# Dec->Dec rates agree to about 0.0001pp), so anything bigger is a wrong value,
+# such as the September 2026 row of Shiller's November upload, which held
+# October's figure: 0.17% off. (This was 0.2pp, which would have let that through.)
+BLS_TOL = 0.0005
 
 
-def bls_crosscheck(years, inflation, refresh):
-    """Soft cross-check of recent inflation against the BLS itself.
-
-    Returns a status dict recorded into the emitted data so the SITE can say
-    when its figures are unverified -- a check that only ever whispers into a
-    log is not a check anyone acts on. Never aborts: multpl stays the source of
-    record, and a BLS outage must not block an otherwise-good deploy.
-    """
+def fetch_bls(refresh):
+    """The BLS's published CPI-U months as ({(year, month): level}, None), or
+    (None, why) when the API cannot be reached or read. Never aborts: the BLS
+    confirms and cross-checks; Shiller's workbook stays the source of record, and
+    a BLS outage must not block an otherwise-good deploy."""
     raw = fetch(BLS_URL, "bls_cpi.json", refresh, optional=True)
     if raw is None:
-        return {"name": "BLS CPI cross-check", "status": "unavailable",
-                "detail": "The BLS API could not be reached, so this run's inflation figures "
-                          "come from a single source and were not independently verified."}
+        return None, ("The BLS API could not be reached, so this run's inflation figures "
+                      "come from a single source and were not independently verified.")
     try:
         doc = json.loads(raw)
         if doc.get("status") != "REQUEST_SUCCEEDED":
             raise ValueError(doc.get("status", "unknown status"))
-        dec = {}
+        months = {}
         for s in doc["Results"]["series"]:
             for row in s["data"]:
-                if row["periodName"] == "December":
+                period = row["period"]
+                if not (period.startswith("M") and period != "M13"):   # M13 = annual average
+                    continue
+                try:
                     v = float(row["value"])
-                    if math.isfinite(v) and v > 0:
-                        dec[int(row["year"])] = v
+                except ValueError:       # "-": never published (October 2025, the shutdown)
+                    continue
+                if math.isfinite(v) and v > 0:
+                    months[(int(row["year"]), int(period[1:]))] = v
     except (ValueError, KeyError, TypeError) as e:
-        return {"name": "BLS CPI cross-check", "status": "unavailable",
-                "detail": f"The BLS API response could not be read ({e}); inflation was not "
-                          "independently verified this run."}
+        return None, (f"The BLS API response could not be read ({e}); inflation was not "
+                      "independently verified this run.")
+    return months, None
 
+
+def bls_crosscheck(years, inflation, bls, problem=None):
+    """Soft cross-check of recent inflation against the BLS itself.
+
+    Returns a status dict recorded into the emitted data so the SITE can say
+    when its figures are unverified -- a check that only ever whispers into a
+    log is not a check anyone acts on.
+    """
+    if bls is None:
+        return {"name": "BLS CPI cross-check", "status": "unavailable", "detail": problem}
+    dec = {y: v for (y, m), v in bls.items() if m == 12}
     idx = {y: i for i, y in enumerate(years)}
     worst_y, worst_d, compared = None, 0.0, 0
     for y in sorted(dec):
@@ -400,119 +409,6 @@ def bls_crosscheck(years, inflation, refresh):
                           "(today's-dollar) figures may be off until this is resolved."}
     return {"name": "BLS CPI cross-check", "status": "ok",
             "detail": f"{compared} recent year(s) matched the BLS within {worst_d * 100:.2f}pp."}
-
-
-# Robert Shiller's own workbook -- the PRIMARY source multpl.com republishes.
-# Reading it directly is a second opinion on the numbers multpl gives us, and
-# uniquely it covers the pre-1928 era, where multpl is otherwise our only
-# source. Advisory only: multpl stays the source of record, because this URL is
-# a website-builder CDN blob that can change without notice and because a
-# mis-parse of a binary format must never be able to reach the site.
-SHILLER_URL = ("https://img1.wsimg.com/blobby/go/e5e77e0b-59d1-44d9-ab25-4763ac982e53/"
-               "downloads/165d8a6e-26bf-44ec-a26c-a35f7f993480/ie_data.xls")
-# Observed agreement is mean 0.01pp / worst 0.10pp across 155 years, so these
-# leave ~10x headroom. BOTH are checked: a mean over 150+ years barely moves for
-# one corrupted year (a 5pp error shifts it by 0.03pp), so the worst-year gate is
-# what catches a single bad value, and the mean is what catches systematic drift.
-SHILLER_TOL_MEAN = 0.001   # 0.1pp average
-SHILLER_TOL_WORST = 0.015  # 1.5pp in any single year
-
-
-def _shiller_columns(cells):
-    """{column: {year: {month: value}}} for every plausible numeric column.
-
-    Columns are found by VALUE, not by header text or a pinned index: the caller
-    scores each one against the series we already ship and keeps the best match.
-    A column moved or inserted upstream is then detected rather than silently
-    mis-read -- and it avoids implementing BIFF's shared-string table (and its
-    62 CONTINUE records) purely to read a header.
-    """
-    dates = {}                     # row -> Shiller's YYYY.MM date (note: .1 == October)
-    for (row, col), val in cells.items():
-        if col == 0 and 1871.0 <= val <= 2100.0:
-            dates[row] = val
-    if len(dates) < 1000:
-        raise ValueError("date column not recognisable")
-    out = {}
-    for col in range(1, 12):
-        by_year = {}
-        for row, d in dates.items():
-            v = cells.get((row, col))
-            if not v or v <= 0:
-                continue
-            month = round((d - int(d)) * 100)
-            if 1 <= month <= 12:
-                by_year.setdefault(int(d), {})[month] = v
-        if len(by_year) > 100:
-            out[col] = by_year
-    if not out:
-        raise ValueError("no column carried enough dated values")
-    return out
-
-
-def _annual_inflation(by_year, year):
-    """Inflation for `year` using THIS pipeline's own convention for that era.
-
-    Pre-1928 the reconstruction takes multpl's by-year (January) CPI, so it is a
-    Jan->Jan change; from 1928 the by-month page gives a Dec->Dec change. The
-    cross-check has to mirror that or it reports a divergence that is really
-    just two different (both valid) definitions of annual inflation.
-    """
-    if year <= EXT_LAST:                      # Jan(y) -> Jan(y+1)
-        a, b = by_year.get(year, {}).get(1), by_year.get(year + 1, {}).get(1)
-    else:                                     # Dec(y-1) -> Dec(y)
-        a, b = by_year.get(year - 1, {}).get(12), by_year.get(year, {}).get(12)
-    return (b / a - 1) if (a and b) else None
-
-
-def shiller_crosscheck(years, inflation, refresh):
-    """Soft second opinion on inflation, straight from Shiller's workbook."""
-    try:
-        raw = fetch(SHILLER_URL, "ie_data.xls", refresh, optional=True, binary=True)
-    except Exception as e:                                   # never let this abort a run
-        raw = None
-        print(f"  [warn]  Shiller fetch raised {e!r}")
-    if not raw:
-        return {"name": "Shiller source cross-check", "status": "unavailable",
-                "detail": "Robert Shiller's workbook (the primary source our market data is "
-                          "republished from) could not be downloaded, so the pre-1928 series "
-                          "and inflation were not verified against it this run."}
-    try:
-        cells = xls.read_sheet(raw, "Data")
-        candidates = _shiller_columns(cells)
-    except Exception as e:                                   # incl. XlsError
-        return {"name": "Shiller source cross-check", "status": "unavailable",
-                "detail": f"Robert Shiller's workbook could not be read ({e}); its layout may "
-                          "have changed. Market data was not verified against the primary source."}
-
-    ours = {y: inflation[i] for i, y in enumerate(years) if inflation[i] is not None}
-    best = None
-    for col, by_year in candidates.items():
-        diffs = []
-        for y in sorted(ours):
-            theirs = _annual_inflation(by_year, y)
-            if theirs is not None:
-                diffs.append(abs(theirs - ours[y]))
-        if len(diffs) < 100:
-            continue
-        mean = sum(diffs) / len(diffs)
-        if best is None or mean < best[1]:
-            best = (col, mean, max(diffs), len(diffs))
-    if best is None:
-        return {"name": "Shiller source cross-check", "status": "unavailable",
-                "detail": "No column in Shiller's workbook lined up with our inflation series; "
-                          "its layout has probably changed. Market data was not verified "
-                          "against the primary source."}
-    _, mean_err, worst_err, n = best
-    if mean_err > SHILLER_TOL_MEAN or worst_err > SHILLER_TOL_WORST:
-        return {"name": "Shiller source cross-check", "status": "diverged",
-                "detail": f"Our inflation series differs from Robert Shiller's own data by "
-                          f"{mean_err * 100:.2f} percentage points on average across {n} years "
-                          f"(worst {worst_err * 100:.2f}pp). Inflation-adjusted (today's-dollar) "
-                          "figures, and the pre-1928 history in particular, may be unreliable."}
-    return {"name": "Shiller source cross-check", "status": "ok",
-            "detail": f"{n} years matched Shiller's primary data (mean {mean_err * 100:.2f}pp, "
-                      f"worst {worst_err * 100:.2f}pp)."}
 
 
 def cpi_anchors(years, inflation):
@@ -614,7 +510,76 @@ def sanity(years, series, inflation, today=None):
         sys.exit("FATAL: sanity checks failed -- not writing data.")
 
 
-def emit(years, series, inflation, validation=None):
+# History does not change. Every year already shipped is a baseline today's run
+# must reproduce, for the parts built from Shiller's workbook: the 1871-1927
+# reconstruction and every year's inflation. crosscheck() cannot do this job --
+# it allows several points a year, because it compares a January-to-January
+# approximation with calendar-year totals -- so a column read slightly wrong
+# would pass it. (Pairing January prices with January instead of December
+# dividend yields, for one, moves pre-1928 stock returns by 0.8pp a year on
+# average.) This would not. 0.25pp a year leaves room for multpl's two-decimal
+# rounding, which data shipped before the switch to Shiller's workbook still
+# carries (worst 0.10pp), and nothing else. Damodaran's returns are not
+# compared: he revises his own tables now and then, and that is his call.
+HISTORY_TOL = 0.0025
+ACCEPT_FLAG = "--accept-history-change"
+
+
+def history_unchanged(years, series, inflation, path=None, accept=False):
+    """Guard: the history already shipped must come out the same.
+
+    `path` is the previously shipped data/market-data.json (the deploy scripts
+    stage the committed copy next to the fetchers). A deliberate method change
+    runs with --accept-history-change and commits the regenerated data with it,
+    so the nightly run compares like with like again.
+    """
+    path = path or os.path.join(ROOT, "data", "market-data.json")
+    if not os.path.exists(path):
+        print(f"  [SKIP] no previously shipped {os.path.basename(path)} to compare with")
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        old_idx = {y: i for i, y in enumerate(old["years"])}
+        old_series = {k: old[k] for k in ("stocks", "bonds", "inflation")}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"FATAL: cannot read the previously shipped {path} to compare history with ({e!r}).")
+
+    idx = {y: i for i, y in enumerate(years)}
+    new_series = {"stocks": series["stocks"], "bonds": series["bonds"], "inflation": inflation}
+    spans = {"stocks": (EXT_FIRST, EXT_LAST), "bonds": (EXT_FIRST, EXT_LAST), "inflation": (EXT_FIRST, years[-1])}
+    bad, compared, worst = [], 0, 0.0
+    for k, (first, last) in spans.items():
+        for y in range(first, last + 1):
+            if y not in idx or y not in old_idx:
+                continue                   # a year that is new today has no baseline yet
+            a = new_series[k][idx[y]]
+            b = old_series[k][old_idx[y]] if old_idx[y] < len(old_series[k]) else None
+            if a is None or b is None:
+                bad.append(f"{k} {y}: now {a}, shipped {b}")
+                continue
+            compared += 1
+            worst = max(worst, abs(a - b))
+            if abs(a - b) > HISTORY_TOL:
+                bad.append(f"{k} {y}: now {a * 100:+.2f}%, shipped {b * 100:+.2f}%")
+    if not compared:
+        sys.exit(f"FATAL: {path} shares no years with this run; history could not be compared.")
+    if not bad:
+        print(f"  [PASS] {compared} shipped values reproduced (worst {worst * 100:.3f}pp, "
+              f"tolerance {HISTORY_TOL * 100:.2f}pp)")
+        return
+    for line in bad[:8]:
+        print(f"  [{'ACCEPTED' if accept else 'FAIL'}] {line}")
+    if len(bad) > 8:
+        print(f"  ... and {len(bad) - 8} more")
+    if not accept:
+        sys.exit(f"FATAL: {len(bad)} value(s) already shipped came out different. History should "
+                 "not change, so the source or the way it is read has. If a method change is "
+                 f"deliberate, re-run with {ACCEPT_FLAG} and commit the regenerated data.")
+    print(f"  [ACCEPTED] {len(bad)} change(s) to shipped history ({ACCEPT_FLAG})")
+
+
+def emit(years, series, inflation, validation=None, shiller_url=None):
     payload = {
         "meta": {
             "generated": date.today().isoformat(),
@@ -624,12 +589,16 @@ def emit(years, series, inflation, validation=None):
             "validation": validation or [],
             "sources": {
                 "returns_1928+": DAM_URL + "  (Aswath Damodaran, NYU Stern; authoritative annual totals)",
-                "inflation_1928+": CPI_URL + "  (multpl.com; BLS CPI-U CPIAUCNS series, Dec->Dec)",
-                "pre_1928": "https://www.multpl.com  (Robert Shiller series; stocks=price+dividend-yield, bonds from 10yr yield, CPI)",
+                "inflation_1928+": (shiller_url or shiller.PAGE_URL) + "  (Robert Shiller's monthly "
+                                   "workbook; BLS CPI-U, all items, NSA; Dec->Dec; recent years "
+                                   "cross-checked against the BLS API)",
+                "pre_1928": (shiller_url or shiller.PAGE_URL) + "  (Robert Shiller's monthly workbook; "
+                            "stocks = January price change + December dividend yield, bonds from the "
+                            "January 10-yr yield, inflation from January CPI)",
             },
             "note": ("Annual nominal TOTAL returns (decimals; 0.10 = +10%). "
                      f"{EXT_FIRST}-{EXT_LAST} reconstructed from Shiller data (annual approximation, "
-                     "stocks/bonds/inflation only); 1928+ are Damodaran totals + multpl CPI. "
+                     "stocks/bonds/inflation only); 1928+ are Damodaran totals + CPI-U from Shiller's workbook. "
                      "Gold pre-1971 reflects the official/fixed-price era. "
                      "Re-create + audit with tools/fetch_data.py."),
             "firstYear": years[0],
@@ -662,8 +631,8 @@ def emit(years, series, inflation, validation=None):
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
 
     banner = (f"// AUTO-GENERATED by tools/fetch_data.py on {payload['meta']['generated']}."
-              f"\n// Do NOT edit by hand. Sources: Damodaran (NYU Stern) + multpl CPI (1928+),"
-              f"\n// Shiller/multpl reconstruction ({EXT_FIRST}-{EXT_LAST}). Nominal total returns, decimals."
+              f"\n// Do NOT edit by hand. Sources: Damodaran (NYU Stern) + CPI-U from Shiller's workbook (1928+),"
+              f"\n// Shiller reconstruction ({EXT_FIRST}-{EXT_LAST}). Nominal total returns, decimals."
               f"\n// Years {years[0]}-{years[-1]}; gold/cash/corp/reit/smallcap are null before 1928.\n")
     # Atomic replace: a docker build (or anything else) reading concurrently can
     # never observe a half-written, syntactically-broken file.
@@ -685,23 +654,32 @@ def main():
     t0 = time.time()
     print("Fetching sources...")
     dam = fetch(DAM_URL, "dam.html", refresh)
-    # Shares the cache file with fetch_cape.py (same URL) -> one download for both.
-    cpi = fetch(CPI_URL, "multpl_m_cpi.html", refresh)
+    try:
+        wb = shiller.load(fetch, refresh)
+    except shiller.ShillerError as e:
+        sys.exit(f"FATAL: Robert Shiller's workbook: {e}")
+    m0, m1 = wb["months"][0], wb["months"][-1]
+    print(f"  workbook: {wb['url']}\n            {m0[0]}-{m0[1]:02d} .. {m1[0]}-{m1[1]:02d} "
+          f"(newest {shiller.PROVISIONAL_ROWS} months treated as provisional)")
+    bls, bls_problem = fetch_bls(refresh)
 
-    print("Parsing Damodaran (1928+) + multpl CPI...")
+    print("Parsing Damodaran (1928+) + CPI-U from Shiller's workbook...")
     years28, series28 = parse_damodaran(dam)
-    infl_cpi = parse_cpi(cpi)
+    infl_cpi = dec_dec_inflation(december_cpi(wb, bls))
     keep = [i for i, y in enumerate(years28) if y in infl_cpi]  # need CPI for each return year
+    dropped = [y for y in years28 if y not in infl_cpi and y > max(infl_cpi, default=0)]
+    if dropped:
+        print(f"  waiting on a final December CPI for {dropped}; leaving it out for now")
     years28 = [years28[i] for i in keep]
     for k in series28:
         series28[k] = [series28[k][i] for i in keep]
 
-    print(f"Fetching Shiller pre-1928 extension ({EXT_FIRST}-{EXT_LAST})...")
-    ms = {k: multpl_series(fetch(url, f"multpl_{k}.html", refresh)) for k, url in MULTPL.items()}
+    print(f"Pre-1928 extension ({EXT_FIRST}-{EXT_LAST}) from the same workbook...")
+    price, dyield, cpi_jan, tnx = extension_inputs(wb)
 
     print("Cross-check (reconstruction vs Damodaran on overlap years):")
-    crosscheck(ms["price"], ms["yield"], ms["cpi"], ms["tnx"], years28, series28, infl_cpi)
-    ext = build_extension(ms["price"], ms["yield"], ms["cpi"], ms["tnx"])
+    crosscheck(price, dyield, cpi_jan, tnx, years28, series28, infl_cpi)
+    ext = build_extension(price, dyield, cpi_jan, tnx)
 
     # Merge eras into full 1871-onward arrays (null pre-1928 for assets we can't reconstruct).
     ext_yrs = list(range(EXT_FIRST, EXT_LAST + 1))
@@ -717,17 +695,18 @@ def main():
     cpi_anchors(years, inflation)
     print("Sanity checks:")
     sanity(years, series, inflation)
+    print("History already shipped must come out the same:")
+    history_unchanged(years, series, inflation, accept=ACCEPT_FLAG in sys.argv)
 
     # Soft cross-check LAST: it never blocks a deploy, it annotates one. The
     # result ships with the data and the site surfaces anything but "ok".
     print("Live cross-checks against independent sources (advisory -- never block):")
-    validation = [bls_crosscheck(years, inflation, refresh),
-                  shiller_crosscheck(years, inflation, refresh),
+    validation = [bls_crosscheck(years, inflation, bls, bls_problem),
                   currency_check(years)]
     for v in validation:
         print(f"  [{v['status'].upper()}] {v['name']}: {v['detail']}")
 
-    js_path, json_path, _ = emit(years, series, inflation, validation)
+    js_path, json_path, _ = emit(years, series, inflation, validation, wb["url"])
     print("\nWrote:")
     print(" ", os.path.relpath(js_path, ROOT))
     print(" ", os.path.relpath(json_path, ROOT))

@@ -135,7 +135,12 @@ renders bogus results. Run it with `sh tests/run.sh`.
   sources over certificate-verified HTTPS with redirects refused and response
   sizes capped, validates the parsed numbers against independent anchors,
   writes atomically, and exits non-zero on any doubt — so a failed fetch skips
-  the rebuild and the site keeps serving the last-known-good data.
+  the rebuild and the site keeps serving the last-known-good data. One URL is
+  not pinned: each upload of Robert Shiller's workbook gets a new address, so
+  `tools/shiller.py` reads it from his page, and accepts it only on the pinned
+  file host, under his account, with the expected file name. The workbook is a
+  binary `.xls` parsed by the stdlib-only, bounds-checked `tools/xls.py`, and its
+  columns must match fixed historical values before anything is used.
 
 ## Deployment hardening (recommended)
 

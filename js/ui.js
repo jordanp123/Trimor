@@ -1073,12 +1073,18 @@
   // being tested -- which is why success rates across lengths are only roughly
   // comparable, and why a longer plan can occasionally score slightly higher.
   // `worst`: the largest rise in success rate measured from adding ONE year to
-  // a plan, over 10-60 year lengths and five allocations (points, rounded up).
-  // Re-measured after the final-year fix: it had been quoted as "under 2" for
-  // both, which was the VPW figure alone and is too low for Guyton-Klinger.
+  // a plan; `safe`: the same where both lengths score 90% or more. Measured over
+  // 10-60 year lengths, five allocations, Guyton-Klinger spending of 4-8% and
+  // VPW floors of $15k-$50k on $1M (points, rounded up; tests/test_core.js pins
+  // the worst cases). Re-measured after the final-year fix (it had been quoted
+  // as "under 2", the VPW figure alone), and again in November 2026 on data
+  // read straight from Shiller's workbook: one 53-year Guyton cycle (1877) that
+  // had passed on multpl's rounded figures fails on the unrounded ones, taking
+  // Guyton's worst rise from 10.6 to 11.5 points, and a finer grid found a
+  // 5.1-point rise among 90%+ Guyton plans that a single shared "about 3" missed.
   const LENGTH_DEPENDENT = {
-    vpw: { why: "VPW sets each year's withdrawal from the years you have left", worst: 4 },
-    guyton: { why: "Guyton-Klinger stops making its capital-preservation cut inside the final 15 years", worst: 10 },
+    vpw: { why: "VPW sets each year's withdrawal from the years you have left", safe: 2, worst: 5 },
+    guyton: { why: "Guyton-Klinger stops making its capital-preservation cut inside the final 15 years", safe: 6, worst: 12 },
   };
 
   // Shown only when such a strategy is selected AND failures are actually
@@ -1090,7 +1096,7 @@
   // longer one outright (measured: 861 such start-year flips for VPW with a
   // floor and 2,643 for Guyton, against 182 and 71 that merely became
   // "unknown" because the data ran out). The note says so, with the measured
-  // size: up to ~3 points where success is 90%+, more where plans fail often.
+  // size for the selected strategy: where success is 90%+, and where plans fail often.
   function renderHorizonNote(s) {
     const note = $("horizonNote");
     const ld = s && s.mode === "historical" && s.failed > 0 && s.spending
@@ -1101,7 +1107,7 @@
       "and not just the stretch of history being tested. Success rates at different " +
       "lengths are therefore only roughly comparable: a longer plan spends less each " +
       "year, so it can survive start years that a shorter plan fails, and can even score " +
-      "higher. Measured: up to about 3 points where success is 90% or more, and up to about " +
+      "higher. Measured: up to about " + ld.safe + " points where success is 90% or more, and up to about " +
       ld.worst + " points on plans that fail often. Compare plans at one length.";
   }
 

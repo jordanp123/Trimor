@@ -2,10 +2,11 @@
 """
 fetch_cape.py  --  Reproducible CAPE (Shiller PE) pipeline for WebSWR.
 
-Builds the data the CAPE-based withdrawal strategy needs, from public multpl.com
-(Robert Shiller) monthly series. Pure Python standard library only -- no third-
-party packages, so there is nothing in the supply chain to compromise. Re-run any
-time and `git diff` js/cape-data.js to audit exactly what changed.
+Builds the data the CAPE-based withdrawal strategy needs, from Robert Shiller's
+monthly workbook (shillerdata.com; see shiller.py). Pure Python standard library
+only -- no third-party packages, so there is nothing in the supply chain to
+compromise. Re-run any time and `git diff` js/cape-data.js to audit exactly what
+changed.
 
 Two products
 ------------
@@ -26,9 +27,12 @@ Two products
 
 The withdrawal rule itself (WR = a + b / CAPE) lives in js/core.js.
 
-Sources (all multpl.com, monthly tables)
-  s-p-500-historical-prices, s-p-500-earnings, s-p-500-dividend-yield, cpi,
-  shiller-pe (the last is only a CROSS-CHECK target for our own computation).
+Sources
+  Robert Shiller's workbook: monthly S&P price, dividends, earnings, CPI, and his
+  own CAPE (a CROSS-CHECK target for our computation, and the freshest standard
+  CAPE). Until November 2026 these came from multpl.com, which republished the
+  workbook and then went offline.
+  Big ERN's public toolbox sheet (optional): his own near-daily adjusted CAPE.
 
 Usage
   python3 fetch_cape.py            # use cached downloads if present, else fetch
@@ -45,33 +49,35 @@ import sys
 import time
 import urllib.request
 from datetime import date, datetime, timedelta
-from html.parser import HTMLParser
+
+import shiller  # local: finds, reads and checks Robert Shiller's workbook (via xls.py)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 CACHE = os.path.join(HERE, ".cache")
 
-# multpl monthly ("by-month") tables. Newest row first, back to 1871.
-SRC = {
-    "price":   "https://www.multpl.com/s-p-500-historical-prices/table/by-month",
-    "earn":    "https://www.multpl.com/s-p-500-earnings/table/by-month",
-    "dyield":  "https://www.multpl.com/s-p-500-dividend-yield/table/by-month",
-    "cpi":     "https://www.multpl.com/cpi/table/by-month",
-    "shiller": "https://www.multpl.com/shiller-pe/table/by-month",  # cross-check only
-}
-
 # Big ERN's own near-daily published numbers: the "Recent CAPE Estimates" block of
 # his public SWR-toolbox Google Sheet (linked from SWR Series Part 28/54). CAPE.2
 # is his adjusted "better CAPE" -- the exact number his spreadsheet shows -- built
-# on S&P Global earnings estimates that Shiller/multpl don't carry. gviz+range
+# on S&P Global earnings estimates that Shiller's workbook doesn't carry. gviz+range
 # serves ~150 BYTES of CSV, directly (no redirect), so the strict fetcher applies.
 # This source is OPTIONAL: if it's unreachable, stale, malformed, or disagrees
-# with our independently computed value by >12%, we fall back to the computed one.
+# with our independent computation, we fall back to the computed value.
+#
+# "Disagrees" compares like with like. His figures are as of his sheet's date;
+# Shiller's newest row can be weeks older (multpl's figures were daily, so this
+# never mattered before). Set against the older figure, any market move since
+# Shiller's last upload would read as disagreement. So the test compares the
+# ADJUSTMENT -- his CAPE.2 / CAPE.1, both from the same day, against our better /
+# standard, both from the same month -- which barely moves with the market. A
+# loose check of his CAPE.1 against Shiller's own catches a level that is
+# simply wrong.
 ERN_SHEET = ("https://docs.google.com/spreadsheets/d/"
              "1QGrMm6XSGWBVLI8I_DOAeJV5whoCnSdmaR8toQB2Jz8"
              "/gviz/tq?tqx=out:csv&sheet=CAPE-based%20Rule&range=B1:D12")
 ERN_MAX_AGE_DAYS = 45   # if his sheet stops updating, fall back rather than freeze
-ERN_MAX_DIVERGENCE = 0.12  # vs our computed better-CAPE (method matches him ~±3%)
+ERN_MAX_DIVERGENCE = 0.12  # his adjustment vs ours (they agree to ~±3%: 0.898 vs 0.878 in Nov 2026)
+ERN_MAX_LEVEL_GAP = 0.30   # his CAPE.1 vs Shiller's newest CAPE: method (~4%) plus market drift
 
 # Top U.S. federal statutory corporate income-tax rate by year (step function).
 # Used ONLY to normalize the recent 10-year earnings window to today's rate for
@@ -84,8 +90,6 @@ TAX_STEPS = [
 ]
 TAX_NOW = 0.21
 
-MONTHS = {m: i + 1 for i, m in enumerate(
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"])}
 WINDOW = 120  # trailing months (10 years) for the CAPE earnings average
 
 
@@ -98,7 +102,7 @@ def statutory_rate(year):
 
 # --- fetch hardening (this runs unattended from cron; treat the network and the
 # --- local machine as hostile) -------------------------------------------------
-MAX_FETCH_BYTES = 8 * 1024 * 1024  # pages are ~30 KB; refuse a streaming-DoS response
+MAX_FETCH_BYTES = 8 * 1024 * 1024  # largest is Shiller's ~1.7 MB workbook; refuse a streaming-DoS response
 
 # Honest, non-browser User-Agent. Do NOT impersonate a browser ("Mozilla/..."):
 # some CDN bot-managers (e.g. FRED's Akamai edge, used by the sibling fetch_data.py)
@@ -119,16 +123,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
 
-def fetch(url, cache_name, refresh, optional=False):
+def fetch(url, cache_name, refresh, optional=False, binary=False):
     """Return text of url, caching under tools/.cache ONLY (repo-local). Never a
     world-writable dir like /tmp, where any local process could plant a file the
     pipeline would silently trust. `optional=True` sources return None on failure
-    instead of aborting the pipeline (the caller must have a fallback)."""
+    instead of aborting the pipeline (the caller must have a fallback).
+    `binary=True` returns bytes and caches them verbatim (Shiller's .xls)."""
     os.makedirs(CACHE, exist_ok=True)
     path = os.path.join(CACHE, cache_name)
     if not refresh and os.path.exists(path):
+        print(f"  [cache] {cache_name} <- {path}")
+        if binary:
+            with open(path, "rb") as f:
+                return f.read()
         with open(path, encoding="utf-8", errors="replace") as f:
-            print(f"  [cache] {cache_name} <- {path}")
             return f.read()
     last = None
     for attempt in range(1, FETCH_RETRIES + 1):
@@ -139,6 +147,10 @@ def fetch(url, cache_name, refresh, optional=False):
                 data = r.read(MAX_FETCH_BYTES + 1)
             if len(data) > MAX_FETCH_BYTES:
                 sys.exit(f"FATAL: {url} sent more than {MAX_FETCH_BYTES} bytes; refusing.")
+            if binary:
+                with open(path, "wb") as f:
+                    f.write(data)
+                return data
             raw = data.decode("utf-8", errors="replace")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(raw)
@@ -174,58 +186,6 @@ def parse_ern_sheet(text):
     return {"asOf": as_of, "cape1": c1, "cape2": c2}
 
 
-class TableParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.rows, self.cur, self.cell = [], None, None
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "tr":
-            self.cur = []
-        elif tag in ("td", "th"):
-            self.cell = []
-
-    def handle_endtag(self, tag):
-        if tag in ("td", "th") and self.cell is not None:
-            self.cur.append(re.sub(r"\s+", " ", "".join(self.cell)).strip())
-            self.cell = None
-        elif tag == "tr" and self.cur is not None:
-            self.rows.append(self.cur)
-            self.cur = None
-
-    def handle_data(self, data):
-        if self.cell is not None:
-            self.cell.append(data)
-
-
-def parse_month_table(text):
-    """multpl 'by-month' table -> {(year, month): float}, newest row wins."""
-    p = TableParser()
-    p.feed(text)
-    out = {}
-    for r in p.rows:
-        if len(r) < 2:
-            continue
-        m = re.match(r"([A-Z][a-z]{2})\s+\d{1,2},\s+(\d{4})", r[0])
-        if not m:
-            continue
-        mon = MONTHS.get(m.group(1))
-        yr = int(m.group(2))
-        if mon is None:
-            continue
-        v = r[1].replace(",", "").replace("%", "").replace("$", "").strip()
-        try:
-            val = float(v)
-        except ValueError:
-            continue
-        # float() accepts "Infinity"/"NaN"/"1e999" -- non-finite values would emit
-        # as bare `inf`/`nan`, which is INVALID JS and would break the served file.
-        if not math.isfinite(val):
-            continue
-        out.setdefault((yr, mon), val)  # table is newest-first; keep the newest
-    return out
-
-
 def ordered_months(present):
     """Sorted oldest->newest list of (year, month) keys."""
     return sorted(present, key=lambda ym: (ym[0], ym[1]))
@@ -245,9 +205,9 @@ def ffill(series, months):
 def build(price, earn, dyield, cpi):
     """Return (months, arrays) where arrays hold aligned monthly values.
 
-    Auto-detects whether multpl's earnings column is nominal or already CPI-
-    adjusted by trying both against the standard-CAPE cross-check; converts to
-    nominal so the total-return math is consistent.
+    Earnings are taken as they come; detect_earnings_basis() then works out
+    whether they are nominal (Shiller's workbook) or already CPI-adjusted
+    (multpl's were) and every function below takes that basis as a flag.
     """
     # Universe = months present in price AND cpi (the always-complete series).
     months = [ym for ym in ordered_months(set(price) & set(cpi))]
@@ -264,7 +224,7 @@ def standard_cape(months, P, E, C, earnings_are_real):
     """Standard real Shiller CAPE at each month with a full trailing window.
 
     CAPE_t = P_t / mean_{k=t-119..t}( E_k deflated to month-t dollars ).
-    `earnings_are_real`: if True, multpl's E is already present-$ (undo it first).
+    `earnings_are_real`: if True, E is already present-$ (undo it first).
     Returns {(y,m): cape}.
     """
     idx = {ym: i for i, ym in enumerate(months)}
@@ -291,7 +251,10 @@ def reinvestment_index(months, P, E, yld, C, earnings_are_real):
     c_last = C[months[-1]]
     G, g = {}, 1.0
     for ym in months:
-        e_real = E[ym] if earnings_are_real else E[ym] * (C[ym] / c_last)
+        # Nominal -> present-$ multiplies by c_last / C. (This branch read C / c_last
+        # until Shiller's nominal earnings first sent the pipeline down it; multpl's
+        # were already real, so the inverted factor had never run.)
+        e_real = E[ym] if earnings_are_real else E[ym] * (c_last / C[ym])
         ey = (e_real * C[ym] / c_last) / P[ym]         # nominal earnings yield E/P
         rey = max(ey - yld[ym] / 100.0, 0.0)           # retained = earnings yld - div yld
         g *= (1.0 + rey / 12.0)
@@ -318,11 +281,40 @@ def better_cape(months, P, E, C, earnings_are_real, G, ti):
     win = months[ti - WINDOW + 1:ti + 1]
     s = 0.0
     for k in win:
-        e_real = E[k] if earnings_are_real else E[k] * (C[k] / c_last)
+        e_real = E[k] if earnings_are_real else E[k] * (c_last / C[k])   # see reinvestment_index
         taxfac = (1.0 - TAX_NOW) / (1.0 - statutory_rate(k[0]))
         s += e_real * taxfac * (G[t] / G[k])           # gross up for retained-earnings reinvestment
     avg = s / WINDOW
     return realprice / avg if avg > 0 else None
+
+
+def pick_current(ern, ratio, std_fresh, better_fresh, fresh_ym, today=None):
+    """Which current better CAPE to ship: (value, source, as-of date, standard).
+
+    ERN's published CAPE.2 when his sheet is fresh, sane and agrees with our own
+    computation (see ERN_SHEET for how "agrees" is measured), else our computed
+    value. `standard` is the standard CAPE from the same date as the value
+    chosen -- his CAPE.1, or Shiller's newest -- for the sanity checks to compare
+    against.
+    """
+    today = today or date.today()
+    why = None
+    if ern is None:
+        why = "ERN sheet unavailable or not recognized"
+    elif not (5 < ern["cape2"] < 80 and ern["cape2"] < ern["cape1"]):
+        why = f"ERN values implausible (CAPE.1={ern['cape1']}, CAPE.2={ern['cape2']})"
+    elif today - ern["asOf"] > timedelta(days=ERN_MAX_AGE_DAYS):
+        why = f"ERN sheet stale (as of {ern['asOf']})"
+    elif abs((ern["cape2"] / ern["cape1"]) / ratio - 1) > ERN_MAX_DIVERGENCE:
+        why = (f"ERN adjustment {ern['cape2'] / ern['cape1']:.3f} (CAPE.2/CAPE.1) is more than "
+               f"{ERN_MAX_DIVERGENCE:.0%} from ours, {ratio:.3f}")
+    elif abs(ern["cape1"] / std_fresh - 1) > ERN_MAX_LEVEL_GAP:
+        why = (f"ERN CAPE.1 {ern['cape1']} is more than {ERN_MAX_LEVEL_GAP:.0%} from Shiller's "
+               f"{std_fresh:.2f} ({fresh_ym[0]}-{fresh_ym[1]:02d})")
+    if why:
+        print(f"  [warn]  {why}; using computed value")
+        return better_fresh, "computed (ERN method)", None, std_fresh
+    return ern["cape2"], "ERN published (SWR toolbox sheet)", ern["asOf"], ern["cape1"]
 
 
 def market_years():
@@ -337,9 +329,9 @@ def market_years():
     sys.exit("FATAL: could not read market-data years to align CAPE series.")
 
 
-def detect_earnings_basis(months, P, earn, C, shiller):
-    """Return True if multpl earnings look CPI-adjusted (real), else False, by
-    whichever interpretation better matches multpl's own published Shiller PE."""
+def detect_earnings_basis(months, P, earn, C, published):
+    """Return True if the earnings look CPI-adjusted (real), else False, by
+    whichever interpretation better matches the source's own published CAPE."""
     ef = ffill(earn, months)
     best = {}
     for real in (False, True):
@@ -347,14 +339,14 @@ def detect_earnings_basis(months, P, earn, C, shiller):
         errs = []
         for ym, cv in cape.items():
             # Only trust months with FINAL earnings (>=2 yrs old) for validation.
-            if ym in shiller and ym[0] <= date.today().year - 2:
-                errs.append(abs(cv - shiller[ym]) / shiller[ym])
+            if ym in published and ym[0] <= date.today().year - 2:
+                errs.append(abs(cv - published[ym]) / published[ym])
         best[real] = sum(errs) / len(errs) if errs else 9.9
     real = best[True] < best[False]
     print(f"  earnings basis: {'REAL (CPI-adj)' if real else 'NOMINAL'} "
           f"(rel err nominal={best[False]*100:.2f}% real={best[True]*100:.2f}%)")
     if min(best.values()) > 0.05:
-        sys.exit(f"FATAL: neither earnings interpretation matches multpl Shiller PE "
+        sys.exit(f"FATAL: neither earnings interpretation matches Shiller's published CAPE "
                  f"(best rel err {min(best.values())*100:.1f}%). Source format changed.")
     return real, min(best.values())
 
@@ -370,7 +362,7 @@ def emit(payload):
     lines.append("}")
     pretty = "\n".join(lines)
     banner = (f"// AUTO-GENERATED by tools/fetch_cape.py on {payload['meta']['generated']}."
-              "\n// Do NOT edit by hand. Source: multpl.com (Robert Shiller CAPE series)."
+              "\n// Do NOT edit by hand. Source: Robert Shiller's monthly workbook (shillerdata.com)."
               "\n// capeAnnual = standard real Shiller CAPE at each year-START (January --"
               "\n// observable when that year's withdrawal is made; no look-ahead);"
               "\n// latest.betterCape = ERN total-return + tax-adjusted current valuation."
@@ -398,21 +390,23 @@ def emit(payload):
 def main():
     refresh = "--refresh" in sys.argv
     t0 = time.time()
-    print("Fetching multpl monthly series...")
-    raw = {k: fetch(url, f"multpl_m_{k}.html", refresh) for k, url in SRC.items()}
-    price = parse_month_table(raw["price"])
-    earn = parse_month_table(raw["earn"])
-    dyield = parse_month_table(raw["dyield"])
-    cpi = parse_month_table(raw["cpi"])
-    shiller = parse_month_table(raw["shiller"])
-    print(f"  rows: price={len(price)} earn={len(earn)} dyield={len(dyield)} "
-          f"cpi={len(cpi)} shiller={len(shiller)}")
+    print("Fetching Robert Shiller's workbook...")
+    try:
+        wb = shiller.load(fetch, refresh)
+    except shiller.ShillerError as e:
+        sys.exit(f"FATAL: Robert Shiller's workbook: {e}")
+    price, earn, cpi, published = wb["price"], wb["earnings"], wb["cpi"], wb["cape"]
+    # Dividend YIELD (%), as the reinvestment math wants it. Blank for the newest
+    # months, like earnings; build() carries the last known value forward.
+    dyield = {ym: d / price[ym] * 100.0 for ym, d in wb["dividend"].items()}
+    print(f"  {wb['url']}\n  rows: price={len(price)} earn={len(earn)} dyield={len(dyield)} "
+          f"cpi={len(cpi)} cape={len(published)}")
 
     months, P, E, Y, C = build(price, earn, dyield, cpi)
     print(f"  aligned {len(months)} months: {months[0]} .. {months[-1]}")
 
-    print("Cross-check our CAPE vs multpl's published Shiller PE:")
-    real, relerr = detect_earnings_basis(months, P, earn, C, shiller)
+    print("Cross-check our CAPE vs Shiller's own published CAPE:")
+    real, relerr = detect_earnings_basis(months, P, earn, C, published)
     cape, pos = standard_cape(months, P, E, C, real)   # pos = {(y,m): month index}
     G = reinvestment_index(months, P, E, Y, C, real)
 
@@ -434,12 +428,13 @@ def main():
     better_last = better_cape(months, P, E, C, real, G, len(months) - 1)
     ratio = better_last / std_last
 
-    # Freshness (ERN adjustment #1): the shipped CURRENT value uses multpl's most
-    # recently PUBLISHED Shiller PE as the standard (it already folds in the latest
-    # price and forward-earnings estimates that our own CPI-gated calc lags by a
-    # month), then applies the slowly-moving adjustment ratio for the better CAPE.
-    fresh_ym = max(shiller)
-    std_fresh = shiller[fresh_ym]
+    # Freshness (ERN adjustment #1): the shipped CURRENT value uses Shiller's most
+    # recently PUBLISHED CAPE as the standard (his newest row folds in the latest
+    # price and the earnings estimates our own computation only forward-fills),
+    # then applies the slowly-moving adjustment ratio for the better CAPE. It is
+    # as fresh as his last upload -- about monthly -- which latest.date states.
+    fresh_ym = max(published)
+    std_fresh = published[fresh_ym]
     better_fresh = std_fresh * ratio
 
     # ERN spreadsheet anchors: our method must reproduce his PUBLISHED adjusted CAPE.
@@ -451,21 +446,9 @@ def main():
     # fresh, sane, and agrees with our independently computed value -- so the app
     # shows exactly what his spreadsheet shows. Our computed number stays as the
     # cross-validator and the fallback if his sheet is unreachable/stale/odd.
-    better_used, better_src, as_of, ern = better_fresh, "computed (ERN method)", None, None
     raw_ern = fetch(ERN_SHEET, "ern_sheet.csv", refresh, optional=True)
-    if raw_ern is not None:
-        ern = parse_ern_sheet(raw_ern)
-        if ern is None:
-            print("  [warn]  ERN sheet layout not recognized; using computed value")
-        elif not (5 < ern["cape2"] < 80 and ern["cape2"] < ern["cape1"]):
-            print(f"  [warn]  ERN values implausible (CAPE.1={ern['cape1']}, CAPE.2={ern['cape2']}); using computed")
-        elif date.today() - ern["asOf"] > timedelta(days=ERN_MAX_AGE_DAYS):
-            print(f"  [warn]  ERN sheet stale (as of {ern['asOf']}); using computed value")
-        elif abs(ern["cape2"] / better_fresh - 1) > ERN_MAX_DIVERGENCE:
-            print(f"  [warn]  ERN CAPE.2 {ern['cape2']} diverges >{ERN_MAX_DIVERGENCE:.0%} from computed "
-                  f"{better_fresh:.2f}; using computed value")
-        else:
-            better_used, better_src, as_of = ern["cape2"], "ERN published (SWR toolbox sheet)", ern["asOf"]
+    ern = parse_ern_sheet(raw_ern) if raw_ern is not None else None
+    better_used, better_src, as_of, std_ref = pick_current(ern, ratio, std_fresh, better_fresh, fresh_ym)
 
     latest = {
         "date": as_of.isoformat() if as_of else f"{fresh_ym[0]}-{fresh_ym[1]:02d}",
@@ -485,8 +468,8 @@ def main():
         ("standard (fresh) CAPE in 5..80", 5 < std_fresh < 80),
         ("computed better CAPE in 5..80 (validator/fallback)", 5 < better_fresh < 80),
         ("SHIPPED better CAPE in 5..80", 5 < better_used < 80),
-        ("better < standard (ERN direction)", better_used < std_fresh),
-        ("shipped/standard ratio in 0.7..0.95", 0.7 < better_used / std_fresh < 0.95),
+        ("better < standard (ERN direction)", better_used < std_ref),
+        ("shipped/standard ratio in 0.7..0.95 (same-date standard)", 0.7 < better_used / std_ref < 0.95),
         ("computed-method ratio in 0.7..0.95", 0.7 < ratio < 0.95),
         ("ERN anchor: Oct-2022 adjusted ~21 (got %s)" % (round(oct22, 1) if oct22 else "n/a"),
          oct22 is None or 19.5 < oct22 < 23.0),
@@ -517,11 +500,12 @@ def main():
     payload = {
         "meta": {
             "generated": date.today().isoformat(),
-            "source": "https://www.multpl.com  (Robert Shiller S&P 500 CAPE series, monthly)",
+            "source": wb["url"] + "  (Robert Shiller's workbook: S&P 500 price, dividends, "
+                                  "earnings, CPI and CAPE, monthly)",
             "method": ("capeAnnual = standard real Shiller CAPE at each year-START (January; "
                        "10-yr real earnings avg) so the backtest only uses information "
                        "observable at withdrawal time. latest.standardCape = "
-                       "multpl's freshest published Shiller PE; latest.betterCape = that times "
+                       "Shiller's most recent published CAPE; latest.betterCape = that times "
                        "the ERN adjustment ratio -- EPS grossed up by the retained-earnings "
                        "yield (earnings yield minus dividend yield) and tax-normalized to "
                        "today's %d%% statutory rate. Reproduces ERN's published adjusted CAPE "
@@ -542,7 +526,7 @@ def main():
     print("\nWrote:")
     print(" ", os.path.relpath(jsp, ROOT))
     print(" ", os.path.relpath(jsonp, ROOT))
-    print(f"\nLatest ({latest['date']}): standard CAPE {latest['standardCape']} (multpl), "
+    print(f"\nLatest ({latest['date']}): standard CAPE {latest['standardCape']} (Shiller), "
           f"better CAPE {latest['betterCape']}  [source: {latest['source']}; "
           f"computed-method value {latest['computedBetter']}].")
     print(f"ERN anchors: Oct-2022 adjusted={round(oct22,1) if oct22 else 'n/a'} (ERN ~21), "

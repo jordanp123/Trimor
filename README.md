@@ -117,6 +117,7 @@ reproducible, **standard-library-only** Python pipeline:
 ```sh
 python3 tools/fetch_data.py            # uses cached downloads if present
 python3 tools/fetch_data.py --refresh  # force re-download
+python3 tools/fetch_cape.py --refresh  # CAPE -> js/cape-data.js (after fetch_data: it uses its years)
 python3 tools/fetch_mortality.py       # SSA life table -> js/mortality-data.js
 ```
 
@@ -129,16 +130,34 @@ Sources (all public):
 
 - **1928–present** — Aswath Damodaran (NYU Stern) annual total returns for
   stocks, bonds, bills, corporates, real estate, gold and small-cap; inflation
-  from **BLS** CPI-U (Dec→Dec), fetched via multpl.com's Shiller series.
-- **1871–1927** — reconstructed from **Robert Shiller’s** annual series (S&P price
-  + dividend yield → stock total return; the 10-yr yield → a par-bond total
-  return; CPI → inflation). This pre-1928 span is an **annual approximation**
+  from **BLS** CPI-U (Dec→Dec), read from Robert Shiller's monthly workbook
+  and cross-checked against the BLS's own API.
+- **1871–1927** — reconstructed from **Robert Shiller’s** monthly workbook (the
+  January-to-January S&P price change plus that year's December dividend yield
+  → stock total return; the January 10-yr yield → a par-bond total return;
+  January CPI → inflation). This pre-1928 span is an **annual approximation**
   and covers stocks, bonds and inflation only — gold/cash/corporates/real-estate/
   small-cap begin in 1928, so an allocation that uses them limits cycles to 1928+.
+- **CAPE** — Shiller's monthly price, earnings and CPI, checked against his
+  own published CAPE (`tools/fetch_cape.py`), plus Big ERN's published
+  adjusted CAPE when it is fresh and agrees.
+
+Shiller's workbook ([shillerdata.com](https://shillerdata.com/)) gets a new
+download address with every upload, so `tools/shiller.py` reads the link from his
+page on each run and checks the file's layout against fixed historical values.
+Until November 2026 these series came from multpl.com, which republished the
+same workbook and then went offline; the switch reproduced every shipped value
+to within multpl's two-decimal rounding. His newest few months are provisional
+(CPI he has estimated before the BLS publishes it), so a December counts toward
+inflation only once three newer months exist or the BLS confirms the figure.
 
 The pipeline re-validates the reconstruction against Damodaran on overlapping
 years on every run and refuses to emit data if a source’s format drifts, so you
-can re-run it and `git diff` the JSON to see exactly what changed.
+can re-run it and `git diff` the JSON to see exactly what changed. It also
+refuses a run in which any year it has already shipped comes out different
+(history does not change; the source, or the way it is read, has). A deliberate
+method change runs `fetch_data.py --refresh --accept-history-change` and commits
+the regenerated data with it.
 
 ### Once a year
 
@@ -146,8 +165,10 @@ The data grows by one year every January. A deployed site takes that in its
 stride; a few things with a date on them still need a person:
 
 - **January: nothing to do on a deployed site.** The nightly pipeline accepts a
-  newly published year by itself, as soon as that year's December CPI exists. It
-  still refuses a year that is in progress, and a dataset that has lost years.
+  newly published year by itself, as soon as Damodaran has published it and
+  Shiller's workbook carries a final December CPI for it (confirmed by the BLS,
+  or three months old). It still refuses a year that is in progress, and a
+  dataset that has lost years.
   The Help text's year range and cycle counts are filled in from the data. If
   the newest year has not arrived by March, the site says so in its data notice.
   (`tools/test_pipeline.py` runs these rules against the dates that matter.)
@@ -183,6 +204,8 @@ js/ui.js              form + results controller
 js/worker.js          Web Worker (heavy Monte Carlo / solver)
 data/market-data.json GENERATED: same data as JSON, for diffing/audit
 tools/fetch_data.py   reproducible data pipeline (Python stdlib only)
+tools/fetch_cape.py   CAPE series + current valuation, same rules
+tools/shiller.py      finds, reads and checks Robert Shiller's workbook (via tools/xls.py)
 tests/                headless tests (engine, UI smoke, security)
 SECURITY.md           threat model and hardening
 ```

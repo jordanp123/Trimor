@@ -668,7 +668,7 @@ function state_worst() {
   A(note.hidden === false && note.textContent.indexOf("years you have left") >= 0,
     "floored VPW explains that the length is part of the spending rule");
   A(note.textContent.indexOf("roughly comparable") >= 0 &&
-    /up to about 3 points where success is 90% or more, and up to about (4|10) points on plans that fail often/.test(note.textContent),
+    /up to about 2 points where success is 90% or more, and up to about 5 points on plans that fail often/.test(note.textContent),
     "...and quantifies the effect rather than just hand-waving");
 
   // Floorless VPW cannot run dry, so nothing can be reclassified: no caveat.

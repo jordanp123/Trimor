@@ -33,8 +33,10 @@ runbundle "security (hostile hash + input caps)" \
 # The data pipeline against the calendar: a newly published year must be
 # accepted with nobody editing the pipeline (it once pinned "ends 2025", which
 # would have stopped every deploy in January), and a year still in progress or
-# a dataset that lost years must be refused. No network.
-echo "== data pipeline (year rollover, year parsing) =="
+# a dataset that lost years must be refused. Also the rules for reading Robert
+# Shiller's workbook (finding the upload, refusing a changed layout, keeping
+# provisional CPI out, refusing changed history). No network.
+echo "== data pipeline (year rollover, Shiller workbook rules) =="
 if python3 "$DIR/tools/test_pipeline.py"; then :; else fail=1; fi
 echo ""
 

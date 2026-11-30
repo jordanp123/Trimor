@@ -6,9 +6,9 @@ Two tiers:
     checked-in binary. These cover the decoders that are easy to get subtly
     wrong (the four RK encodings especially) and the malformed-input paths,
     which matter because this parser eats a file downloaded off the internet.
-  * Real-file anchors -- run only when tools/.cache/ie_data.xls happens to be
-    present from a pipeline run, and skipped with a note otherwise, so the
-    suite stays offline-clean.
+  * Real-file anchors -- run only when a pipeline run has left Shiller's
+    workbook in tools/.cache (ie_data-<upload id>.xls), and skipped with a note
+    otherwise, so the suite stays offline-clean.
 """
 
 import os
@@ -17,9 +17,20 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xls  # noqa: E402
+import shiller  # noqa: E402
 
-CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "ie_data.xls")
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 fails = []
+
+
+def cached_workbook():
+    """The newest Shiller workbook a pipeline run left in tools/.cache, or None."""
+    try:
+        paths = [os.path.join(CACHE_DIR, n) for n in os.listdir(CACHE_DIR)
+                 if n.startswith("ie_data") and n.endswith(".xls")]
+    except OSError:
+        return None
+    return max(paths, key=os.path.getmtime) if paths else None
 
 
 def check(cond, msg):
@@ -151,9 +162,11 @@ except xls.XlsError:
     check(True, "missing sheet: raises XlsError")
 
 print("\n== xls reader: real Shiller workbook ==")
-if not os.path.exists(CACHE_FILE):
-    print(f"  skipped: {os.path.relpath(CACHE_FILE)} not present (run tools/fetch_data.py first)")
+CACHE_FILE = cached_workbook()
+if not CACHE_FILE:
+    print(f"  skipped: no ie_data*.xls in {os.path.relpath(CACHE_DIR)} (run tools/fetch_data.py first)")
 else:
+    print(f"  using {os.path.relpath(CACHE_FILE)}")
     raw = open(CACHE_FILE, "rb").read()
     names = xls.sheet_names(raw)
     check("Data" in names, f"finds the Data sheet among {len(names)} sheets")
@@ -168,6 +181,14 @@ else:
     dates = [v for (r, c), v in cells.items() if c == 0 and 1871 <= v <= 2100]
     check(len(dates) > 1800 and max(dates) > 2020,
           f"date column spans 1871..{max(dates):.2f} ({len(dates)} months)")
+    # And the pipeline's own reader accepts it: unbroken months, every column
+    # where it expects it, every anchor value matched.
+    try:
+        wb = shiller.parse(raw)
+        last = wb["months"][-1]
+        check(True, f"shiller.parse accepts it: 1871-01..{last[0]}-{last[1]:02d}, all anchors matched")
+    except shiller.ShillerError as e:
+        check(False, f"shiller.parse refuses it: {e}")
 
 print("\nRESULT: " + ("all passed" if not fails else f"{len(fails)} FAILED"))
 sys.exit(1 if fails else 0)
