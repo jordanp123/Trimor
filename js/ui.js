@@ -2104,6 +2104,8 @@
     let vintage = "Market data " + DATA.meta.firstYear + "–" + DATA.meta.lastYear + ", generated " + DATA.meta.generated;
     if (CAPE && CAPE.latest) vintage += " · CAPE as of " + CAPE.latest.date;
     foot.appendChild(el("p", { class: "rpt-vintage", text: vintage }));
+    // A printout must not hide what the page says: an overdue refresh goes on paper too.
+    if (state.refreshProblem) foot.appendChild(el("p", { class: "rpt-vintage", text: state.refreshProblem }));
     foot.appendChild(el("p", { class: "rpt-disclaimer", text: DISCLAIMER }));
     rpt.appendChild(foot);
     return true;
@@ -2215,10 +2217,43 @@
   // the CAPE build records whether it used ERN's published sheet or fell back to
   // its own computation. Anything less than fully verified is stated on the page:
   // a validation that only ever reaches a server log is one nobody acts on.
-  function renderDataHealth() {
+  // ---------- stall warning ----------
+  // The server refreshes the data and redeploys every night. When that job stops
+  // -- a source goes away, a check refuses a download, a commit is refused --
+  // the site keeps serving its last good build, and nothing used to say so:
+  // multpl.com's closure stopped every refresh for a week before anyone noticed.
+  // The page can't ask the server (it fetches nothing, by design), but it knows
+  // the date its data was generated and today's date. Past REFRESH_OVERDUE_DAYS
+  // it says so -- beside the headline (#refreshNote), in the data box, and in the
+  // printed report -- to the reader and to whoever runs this copy. Three days
+  // tolerates a missed run or two (a reboot, a source down for a night) and still
+  // catches a real stall within the week. A copy that never had the nightly job,
+  // such as a local checkout, is just as out of date and says so just the same.
+  const REFRESH_OVERDUE_DAYS = 3;
+  function refreshProblem(now) {
+    const g = DATA && DATA.meta && DATA.meta.generated;
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(g == null ? "" : g));
+    const gen = m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+    if (!gen || gen.getMonth() !== +m[2] - 1 || gen.getDate() !== +m[3])
+      return "This copy's data carries no readable refresh date, so how current it is can't be checked.";
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const days = Math.round((today - gen) / 86400000); // round: a DST change shifts midnight by an hour
+    if (!(days > REFRESH_OVERDUE_DAYS)) return "";
+    return "This copy was last refreshed on " + g + ", " + days + " days ago, though it normally refreshes " +
+      "every night: its automatic update has probably stopped. The current CAPE may be out of date, and a " +
+      "newly published year of returns may be missing; results for the years it covers are unaffected.";
+  }
+
+  // `now` is for the tests; the page always uses the real clock.
+  function renderDataHealth(now) {
     const box = $("dataWarning");
     if (!box) return;
     const problems = [];
+    const overdue = refreshProblem(now instanceof Date && isFinite(now) ? now : new Date());
+    state.refreshProblem = overdue;    // the printed report states it too
+    const note = $("refreshNote");
+    if (note) { note.textContent = overdue; note.hidden = !overdue; }
+    if (overdue) problems.push(overdue); // first: it qualifies everything below it
     const checks = (DATA && DATA.meta && DATA.meta.validation) || [];
     for (let i = 0; i < checks.length; i++) {
       const c = checks[i];

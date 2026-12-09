@@ -199,6 +199,12 @@ Run it directly with `WEBSWR_BASE=/path/to/webroot ~/.local/bin/webswr-update.sh
 if your webroot is not `~/webswr` (the timer needs nothing extra — the unit
 carries the path).
 
+If the refresh stops (a source goes away, a history check refuses a download, a
+commit fails the signature gate), the site keeps serving its last good build,
+and once that build's data is more than three days old the page itself shows a
+notice that its automatic update has probably stopped. The journal above says
+why.
+
 ## Signed commits (the deploy gate)
 
 The nightly job deploys whatever is on the repo's branch, so without a check a

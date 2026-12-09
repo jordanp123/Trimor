@@ -195,8 +195,13 @@ stride; a few things with a date on them still need a person:
 
 The pipeline is deliberately strict: if a source changes its format, or a value
 falls outside its sanity range, the run stops and the site keeps serving its
-last good build. Nothing announces that, so check `update.log` (or the
-"Updated" date on the page) now and then.
+last good build. The page announces that itself: once its data is more than
+three days old (the job runs nightly, so at least three runs in a row have
+failed), it shows a notice beside the results that its automatic update has
+probably stopped. The page can't ask the server anything, so the notice comes
+from the data's own generation date, the same one the "Updated" stamp shows.
+When it appears, the reason is in `update.log` (Docker Compose) or
+`journalctl --user -u webswr-update` (Podman).
 
 ## Project layout
 

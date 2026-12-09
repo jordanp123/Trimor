@@ -158,7 +158,7 @@ var KNOWN = {};
  "freqInfoBtn", "capeInfoBtn", "capeInfo", "gsolveInfoBtn", "gsolveInfo", "incomeInfoBtn", "incomeInfo",
  "ssCutInfoBtn", "ssCutInfo", "adjustInfoBtn", "adjustInfo", "adjInfoBtn", "adjInfo", "mcBlockInfoBtn",
  "seedInfoBtn", "seedInfo", "foldSolve", "sumSolve", "staleNote", "factSpan", "factStarts30", "factCycles30", "mcOptions", "mcBlockWrap", "mcVarBlockWrap", "mcVarBlockHint", "adjBox", "adjBadge", "adjNote", "horizonNote", "mcTrialsCap", "ssCutFields", "ssCutHint", "partnerFields", "rbdTitle", "ybyCard", "ybyStart", "ybyCsv", "ybyNote", "ybyWrap", "runBtn", "solveBtn", "shareBtn",
- "capeRateNow", "withdrawFreq", "withdrawFreqHint", "printBtn", "report", "buildStamp", "dataWarning",
+ "capeRateNow", "withdrawFreq", "withdrawFreqHint", "printBtn", "report", "buildStamp", "dataWarning", "refreshNote",
  "resetBtn", "solveBasis", "solveResult", "gsolveBtn", "gsolveBasis", "gsolveResult", "formMsg", "results", "successCard", "successKind", "successBig", "successLabel", "headStats",
  "progressWrap", "progressBar", "progressLabel", "trajMode", "dollarMode", "trajUnit", "trajCanvas", "histCanvas",
  "rbdCard", "rbdCanvas", "rbdSub", "detailBody",

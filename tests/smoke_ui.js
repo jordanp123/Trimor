@@ -42,11 +42,17 @@ A(document.getElementById("buildStamp").title.indexOf(SWR_DATA.meta.generated) >
 // both directions are pinned by injecting a failed check and re-rendering.
 (function () {
   var box = document.getElementById("dataWarning");
-  A(box.hidden === true, "data-health banner hidden when the build's checks passed");
+  // Rendered against fixed dates: the page itself uses the real clock, and the
+  // committed data's age on the day the suite runs is not part of any test.
+  var gen = SWR_DATA.meta.generated.split("-").map(Number);
+  var dayN = function (n) { return new Date(gen[0], gen[1] - 1, gen[2] + n); };
+  var fresh = dayN(0);
+  SWR.ui.renderDataHealth(fresh);
+  A(box.hidden === true, "data-health banner hidden when the build's checks passed and its data is fresh");
   var savedV = SWR_DATA.meta.validation, savedC = SWR_CAPE && SWR_CAPE.latest && SWR_CAPE.latest.source;
   SWR_DATA.meta.validation = [{ name: "BLS CPI cross-check", status: "diverged",
     detail: "Our 2025 inflation differs from the BLS by 0.50 percentage points." }];
-  SWR.ui.renderDataHealth();
+  SWR.ui.renderDataHealth(fresh);
   A(box.hidden === false, "banner appears when a cross-check diverged");
   A(textOf(box).indexOf("0.50 percentage points") >= 0, "banner states the specific problem");
   A(textOf(box).indexOf("Simulations still run normally") >= 0,
@@ -55,14 +61,50 @@ A(document.getElementById("buildStamp").title.indexOf(SWR_DATA.meta.generated) >
   SWR_DATA.meta.validation = [];
   if (SWR_CAPE && SWR_CAPE.latest) {
     SWR_CAPE.latest.source = "computed (ERN sheet unavailable)";
-    SWR.ui.renderDataHealth();
+    SWR.ui.renderDataHealth(fresh);
     A(box.hidden === false && textOf(box).indexOf("own estimate") >= 0,
       "banner also surfaces a CAPE fallback to a computed estimate");
     SWR_CAPE.latest.source = savedC;
   }
   SWR_DATA.meta.validation = savedV;
-  SWR.ui.renderDataHealth();
+  SWR.ui.renderDataHealth(fresh);
   A(box.hidden === true, "banner hides again once the checks pass");
+
+  // Stall warning. When the nightly refresh stops, the site keeps serving its
+  // last good build; multpl.com's closure stopped every refresh for a week with
+  // nothing on the page to say so. Past three days the page now does.
+  var top = document.getElementById("refreshNote");
+  SWR.ui.renderDataHealth(dayN(3));
+  A(box.hidden === true && top.hidden === true, "3 days without a refresh says nothing yet (a missed run or two is normal)");
+  SWR.ui.renderDataHealth(dayN(4));
+  A(box.hidden === false && textOf(box).indexOf("last refreshed on " + SWR_DATA.meta.generated + ", 4 days ago") >= 0 &&
+    textOf(box).indexOf("automatic update has probably stopped") >= 0,
+    "from the fourth day the page says its automatic update has probably stopped");
+  // The data box sits at the bottom of the results, below the charts and the
+  // year-by-year table; the notice has to be where the headline is too.
+  A(top.hidden === false && top.textContent.indexOf("automatic update has probably stopped") >= 0,
+    "...beside the headline, not only at the bottom of the results");
+  (window._ev.beforeprint || []).forEach(function (f) { f(); });
+  A(textOf(document.getElementById("report")).indexOf("automatic update has probably stopped") >= 0,
+    "...and in the printed report, so paper can't hide it");
+  A(textOf(box).indexOf("current CAPE may be out of date") >= 0 &&
+    textOf(box).indexOf("results for the years it covers are unaffected") >= 0,
+    "...says what that affects, and what it doesn't");
+  SWR.ui.renderDataHealth(dayN(400));
+  A(textOf(box).indexOf("400 days ago") >= 0, "...and keeps counting (400 days)");
+  var savedG = SWR_DATA.meta.generated;
+  ["unknown", "2026-13-40", ""].forEach(function (bad) {
+    SWR_DATA.meta.generated = bad;
+    SWR.ui.renderDataHealth(fresh);
+    A(box.hidden === false && textOf(box).indexOf("no readable refresh date") >= 0,
+      "data dated '" + bad + "' says its freshness can't be checked");
+  });
+  SWR_DATA.meta.generated = savedG;
+  SWR.ui.renderDataHealth(fresh);
+  A(box.hidden === true && top.hidden === true, "...and both clear once the data is fresh again");
+  (window._ev.beforeprint || []).forEach(function (f) { f(); });
+  A(textOf(document.getElementById("report")).indexOf("automatic update has probably stopped") < 0,
+    "...the printed report included");
 })();
 
 // Integration: drive the real ui.js "Find max spending, using Monte Carlo" path.
