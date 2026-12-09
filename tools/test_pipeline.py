@@ -265,6 +265,72 @@ for label, ern in (("a typo in CAPE.2 (adjustment 0.63 vs ours 0.88)", {"asOf": 
 check(pick({"asOf": today, "cape1": 37.3, "cape2": 33.48})[1].startswith("ERN"),
       "and takes ERN's figure on the real November 2026 sheet (37.3 / 33.48)")
 
+print("== a flaky source: an optional one degrades, a required one stops ==")
+# Both fetchers, driven through a stand-in opener (no network): a response cut
+# short mid-transfer (http.client.IncompleteRead is not an OSError, and used to
+# escape the retry loop as a traceback), and an oversized response.
+import http.client  # noqa: E402
+
+
+class _Resp:
+    def __init__(self, body=b"", exc=None):
+        self.body, self.exc = body, exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=-1):
+        if self.exc:
+            raise self.exc
+        return self.body
+
+
+class _Opener:
+    def __init__(self, resp):
+        self.resp, self.calls = resp, 0
+
+    def open(self, req, timeout=None):
+        self.calls += 1
+        return self.resp
+
+
+class _NoSleep:
+    @staticmethod
+    def sleep(s):
+        pass
+
+
+def fetch_with(mod, resp, optional):
+    """(result, exited, opener calls) of mod.fetch against a canned response."""
+    saved = mod._OPENER, mod.time
+    mod._OPENER, mod.time = _Opener(resp), _NoSleep
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = mod.fetch("https://example.invalid/x", "never-written.tmp", True, optional=optional)
+        return got, False, mod._OPENER.calls
+    except SystemExit:
+        return None, True, mod._OPENER.calls
+    finally:
+        mod._OPENER, mod.time = saved
+
+
+cut = _Resp(exc=http.client.IncompleteRead(b"partial"))
+for mod, name in ((fd, "fetch_data"), (fc, "fetch_cape")):
+    res, exited, calls = fetch_with(mod, cut, optional=True)
+    check(res is None and not exited and calls == mod.FETCH_RETRIES,
+          "%s: a response cut short is retried (%d tries), then an optional source is skipped" % (name, calls))
+    res, exited, _ = fetch_with(mod, cut, optional=False)
+    check(exited, "%s: ...and a required one stops the run cleanly" % name)
+huge = _Resp(body=b"x" * (fc.MAX_FETCH_BYTES + 1))
+res, exited, _ = fetch_with(fc, huge, optional=True)
+check(res is None and not exited, "fetch_cape: an oversized optional source (ERN's sheet) is skipped, not fatal")
+res, exited, _ = fetch_with(fc, huge, optional=False)
+check(exited, "fetch_cape: an oversized required source still stops the run")
+
+
 print("== the committed dataset passes its own rules ==")
 with open(os.path.join(os.path.dirname(HERE), "data", "market-data.json"), encoding="utf-8") as fh:
     doc = json.load(fh)

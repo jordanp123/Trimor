@@ -1068,6 +1068,61 @@ A(textOf(document.getElementById("report")).indexOf("retirement simulation repor
   g("runMonteCarlo").checked = true;
 })();
 
+// ===== income and expense rows run as shown, or not at all =====
+// readFlows reads rows leniently and used to change what a row meant without a
+// word: a share link's -$5,000 pension ran as +$5,000 of income, an expense
+// whose last year was blank ran in its first year only, and a last year before
+// the first ran just the first. validate() refuses each of these now.
+(function () {
+  var g = function (id) { return document.getElementById(id); };
+  var saved = g("runMonteCarlo").checked;
+  function clearRows() {
+    ["incomeRows", "adjustRows"].forEach(function (id) {
+      var rs = g(id).querySelectorAll(".flowrow");
+      for (var k = 0; k < rs.length; k++) rs[k].remove();
+    });
+  }
+  function addRow(which, amt, start, end, note) {
+    fire(g(which === "income" ? "addIncome" : "addAdjust"), "click");
+    var rs = g(which === "income" ? "incomeRows" : "adjustRows").querySelectorAll(".flowrow");
+    var row = rs[rs.length - 1];
+    row.querySelector(".f-amt").value = amt;
+    row.querySelector(".f-start").value = start;
+    row.querySelector(".f-end").value = end;
+    if (note) row.querySelector(".f-note").value = note;
+  }
+  function submitWith(setup) {
+    g("runMonteCarlo").checked = false;
+    g("strategy").value = "constant"; fire(g("strategy"), "change");
+    g("initialSpend").value = "40000"; g("years").value = "30"; g("initialValue").value = "1000000";
+    clearRows(); setup(); g("successBig").textContent = "UNTOUCHED";
+    fire(g("inputs"), "submit");
+    return g("formMsg").textContent;
+  }
+  var m = submitWith(function () { addRow("income", "-5000", "1", "30", "pension"); });
+  A(m.indexOf("Income row 1 (pension): the amount must be a dollar figure of 0 or more") === 0 &&
+    g("successBig").textContent === "UNTOUCHED",
+    "a negative income amount is refused, not run as income (" + m + ")");
+  m = submitWith(function () { addRow("adjust", "20000", "5", "", "roof"); });
+  A(m.indexOf("Extra expense/income row 1 (roof): enter its first and last year") === 0 &&
+    g("successBig").textContent === "UNTOUCHED",
+    "an expense with a blank last year is refused, not run as a one-off (" + m + ")");
+  m = submitWith(function () { addRow("adjust", "10000", "10", "3"); });
+  A(m.indexOf("its last year (3) is before its first (10)") >= 0, "a last year before the first is refused (" + m + ")");
+  m = submitWith(function () { addRow("adjust", "10000", "2.5", "8"); });
+  A(m.indexOf("whole numbers") >= 0, "a fractional year is refused, not silently rounded (" + m + ")");
+  m = submitWith(function () { addRow("adjust", "-5e3", "1", "8"); });
+  A(m.indexOf("choose Expense or Income for its direction") >= 0,
+    "a negative typed as -5e3 (the one way past the money formatting) is refused too (" + m + ")");
+  m = submitWith(function () { addRow("income", "", "", ""); addRow("adjust", "0", "", ""); });
+  A(m === "" && /%$/.test(g("successBig").textContent),
+    "an empty row, or a $0 one, is still just ignored (" + (m || g("successBig").textContent) + ")");
+  m = submitWith(function () { addRow("income", "12000", "1", "30"); addRow("adjust", "20000", "5", "5", "roof"); });
+  A(m === "" && /%$/.test(g("successBig").textContent), "complete rows still run (" + (m || g("successBig").textContent) + ")");
+  clearRows();
+  g("runMonteCarlo").checked = saved;
+})();
+
 // ===== results always say which inputs they belong to =====
 // Results belong to the inputs they were RUN with. Editing the form afterwards
 // used to leave them on screen with nothing saying so, and the browser's own

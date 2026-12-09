@@ -40,6 +40,7 @@ Usage
 """
 
 import csv
+import http.client
 import io
 import json
 import math
@@ -146,6 +147,12 @@ def fetch(url, cache_name, refresh, optional=False, binary=False):
             with _OPENER.open(req, timeout=60) as r:  # TLS verified by default; keep it that way
                 data = r.read(MAX_FETCH_BYTES + 1)
             if len(data) > MAX_FETCH_BYTES:
+                # An optional source degrades like any other failure of it; only a
+                # required one stops the run. (This exited for ERN's optional sheet
+                # too, as fetch_data.py's twin of this function never did.)
+                if optional:
+                    print(f"  [warn]  {cache_name} sent more than {MAX_FETCH_BYTES} bytes; ignoring it.")
+                    return None
                 sys.exit(f"FATAL: {url} sent more than {MAX_FETCH_BYTES} bytes; refusing.")
             if binary:
                 with open(path, "wb") as f:
@@ -155,7 +162,10 @@ def fetch(url, cache_name, refresh, optional=False, binary=False):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(raw)
             return raw
-        except OSError as e:  # timeout / connection reset / DNS -- transient; retry
+        # Transient, so retried: timeouts, resets, DNS (OSError), and a response
+        # cut short mid-transfer (IncompleteRead, not an OSError: it used to end
+        # the run with a traceback, even for an optional source).
+        except (OSError, http.client.HTTPException) as e:
             last = e
             if attempt < FETCH_RETRIES:
                 time.sleep(2 * attempt)

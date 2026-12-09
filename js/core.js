@@ -300,9 +300,14 @@
       // 3) Grow the surviving balance, advance inflation.
       port *= 1 + r;
       // Monthly mode: credit the risk-free interest the year's spending earned
-      // while sitting in the T-bill bucket. `spend` is the amount deposited in
-      // January; it never carried market risk, so it's added after growth.
-      const bucket = monthly ? bucketInterest(spend, tbill ? tbill[i] : 0) : 0;
+      // while sitting in the T-bill bucket; it never carried market risk, so
+      // it's added after growth. Only what the PORTFOLIO paid goes in the
+      // bucket: the part of the year's spending that income covers arrives
+      // month by month with that income and earns nothing here. (This once
+      // credited interest on all of `spend`, so a $25k pension on a 4% plan
+      // added about 0.8% to the median 30-year real ending balance.) Fixed
+      // expenses stay out of it, the conservative reading of when they are paid.
+      const bucket = monthly ? bucketInterest(Math.max(0, Math.min(spend, drawNet)), tbill ? tbill[i] : 0) : 0;
       port += bucket;
       series[i + 1] = port;
       const deflStart = cumInfl;

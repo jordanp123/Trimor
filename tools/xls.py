@@ -80,12 +80,20 @@ def _workbook_stream(data):
     difat_next = _u32(data, 68)
     n_difat = _u32(data, 72)
     per = sec // 4
-    guard = 0
-    while difat_next not in (END_OF_CHAIN, FREE_SECT) and guard <= n_difat + 1:
+    # The header's DIFAT count comes from the file, so it is no bound on its
+    # own: a file claiming four billion DIFAT sectors whose chain loops back to
+    # itself used to spin here, growing fat_sectors, until the process was
+    # killed. A real chain visits each sector at most once and cannot be longer
+    # than the file has sectors; the +1 keeps the old tolerance for a count
+    # that is one short.
+    seen, limit = set(), min(n_difat, n_sectors) + 1
+    while difat_next not in (END_OF_CHAIN, FREE_SECT) and len(seen) < limit:
+        if difat_next in seen:
+            raise XlsError("cyclic DIFAT chain")
+        seen.add(difat_next)
         blk = sector(difat_next)
         fat_sectors += [struct.unpack_from("<I", blk, 4 * i)[0] for i in range(per - 1)]
         difat_next = struct.unpack_from("<I", blk, 4 * (per - 1))[0]
-        guard += 1
 
     fat = []
     for s in fat_sectors:
@@ -148,7 +156,10 @@ def _rk(val):
         # Reinterpret as signed then arithmetic-shift, so negatives survive.
         num = float(struct.unpack("<i", struct.pack("<I", val & 0xFFFFFFFC))[0] >> 2)
     else:                                # truncated double
-        num = struct.unpack("<d", struct.pack("<q", (val & 0xFFFFFFFC) << 32))[0]
+        # UNSIGNED pack: a negative double has its sign bit at 2**63, which the
+        # signed "<q" refused ("argument out of range") -- one negative value
+        # stored this way made the whole sheet unreadable.
+        num = struct.unpack("<d", struct.pack("<Q", (val & 0xFFFFFFFC) << 32))[0]
     return num / 100.0 if val & 0x01 else num
 
 

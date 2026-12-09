@@ -40,6 +40,7 @@ Usage
                                    # years change (commit the regenerated data with it)
 """
 
+import http.client
 import json
 import math
 import os
@@ -143,7 +144,11 @@ def fetch(url, cache_name, refresh, optional=False, binary=False):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(raw)
             return raw
-        except OSError as e:  # timeout / connection reset / DNS -- transient; retry
+        # Transient, so retried: a timeout, reset or DNS failure (OSError), and a
+        # response cut short mid-transfer (http.client.IncompleteRead, which is
+        # NOT an OSError and used to escape this loop as a traceback -- stopping
+        # the run even when the source was an optional cross-check).
+        except (OSError, http.client.HTTPException) as e:
             last = e
             if attempt < FETCH_RETRIES:
                 time.sleep(2 * attempt)

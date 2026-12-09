@@ -163,6 +163,42 @@
     return out;
   }
 
+  // What validate() says about the income and expense rows, or "" if they run
+  // as shown. readFlows reads leniently -- it has to turn whatever is in a row
+  // into something the engine can take -- and that leniency used to change what
+  // a row MEANT without a word: a negative amount ran as its opposite (a
+  // -$5,000 pension in a share link ran as +$5,000 of income every year), a
+  // blank last year turned a recurring expense into a one-off (it ran in its
+  // first year only), and a last year before the first ran just the first.
+  // Those are refused here, like every other out-of-range input. A row with no
+  // amount is an empty row and is ignored, as it always was; amounts beyond the
+  // portfolio cap are still clamped by readFlows (only absurd values reach that).
+  function flowRowsProblem() {
+    const groups = [["incomeRows", "Income row ", false], ["adjustRows", "Extra expense/income row ", true]];
+    for (let g = 0; g < groups.length; g++) {
+      const rows = $(groups[g][0]).querySelectorAll(".flowrow");
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const raw = stripNum(row.querySelector(".f-amt").value).trim();
+        if (raw === "") continue;
+        const noteEl = row.querySelector(".f-note");
+        const note = noteEl ? String(noteEl.value).slice(0, MAX_NOTE).trim() : "";
+        const name = groups[g][1] + (i + 1) + (note ? " (" + note + ")" : "");
+        const amt = parseFloat(raw);
+        if (!isFinite(amt) || amt < 0)
+          return name + ": the amount must be a dollar figure of 0 or more" +
+            (groups[g][2] ? " (choose Expense or Income for its direction)." : ".");
+        if (amt === 0) continue;
+        const s = String(row.querySelector(".f-start").value).trim(), e = String(row.querySelector(".f-end").value).trim();
+        const sv = Number(s), ev = Number(e);
+        if (s === "" || e === "" || !Number.isInteger(sv) || !Number.isInteger(ev) || sv < 1 || ev < 1)
+          return name + ": enter its first and last year as whole numbers, 1 or more.";
+        if (ev < sv) return name + ": its last year (" + ev + ") is before its first (" + sv + ").";
+      }
+    }
+    return "";
+  }
+
   // Hardening: the URL hash is fully attacker-controlled (a crafted share link a
   // victim might open), so every value derived from it is bounded to keep memory
   // and CPU finite. There is no server, so these protect the visitor's browser.
@@ -344,7 +380,7 @@
       if (!isFinite(v) || v < -MAX_ADJ || v > MAX_ADJ)
         return "Return adjustments must be between " + (-MAX_ADJ) + "% and +" + MAX_ADJ + "% per year.";
     }
-    return "";
+    return flowRowsProblem();
   }
 
   // Human-readable summary of the active adjustments, e.g.

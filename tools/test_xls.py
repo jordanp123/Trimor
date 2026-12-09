@@ -106,12 +106,17 @@ def rk_bits(value_bits, is_int, div100):
     return (value_bits & 0xFFFFFFFC) | (0x02 if is_int else 0) | (0x01 if div100 else 0)
 
 double_bits = struct.unpack("<Q", struct.pack("<d", 12.5))[0] >> 32  # top 32 bits of 12.5
+neg_bits = struct.unpack("<Q", struct.pack("<d", -1.5))[0] >> 32      # sign bit set
 cases = [
     (rk_bits(100 << 2, True, False), 100.0, "RK int"),
     (rk_bits(100 << 2, True, True), 1.0, "RK int /100"),
     (rk_bits(int(double_bits) << 0, False, False), 12.5, "RK double"),
     (rk_bits(int(double_bits) << 0, False, True), 0.125, "RK double /100"),
     (rk_bits((-250 & 0x3FFFFFFF) << 2, True, False), -250.0, "RK negative int"),
+    # A negative DOUBLE once raised "argument out of range" and made the whole
+    # sheet unreadable: the sign bit sits at 2**63 once shifted into place.
+    (rk_bits(int(neg_bits), False, False), -1.5, "RK negative double"),
+    (rk_bits(int(neg_bits), False, True), -0.015, "RK negative double /100"),
 ]
 recs = [(0x027E, struct.pack("<HHH", 0, i, 0) + struct.pack("<I", bits))
         for i, (bits, _, _) in enumerate(cases)]
@@ -139,20 +144,56 @@ check(abs(cells.get((2, 0), 0) - 42.5) < 1e-12, "FORMULA yields its cached numer
 check((3, 0) not in cells, "FORMULA with a non-numeric cached result is skipped")
 
 print("\n== xls reader: malformed input must raise, never hang or lie ==")
+
+
+def cyclic_difat():
+    """1 KB: a header claiming 2**32-1 DIFAT sectors, and a one-sector DIFAT
+    chain that points back to itself. This used to spin forever, growing a
+    list, because the loop trusted the header's count."""
+    hdr = bytearray(512)
+    hdr[0:8] = bytes.fromhex("d0cf11e0a1b11ae1")
+    struct.pack_into("<H", hdr, 30, 9)                   # 512-byte sectors
+    struct.pack_into("<I", hdr, 68, 0)                   # first DIFAT sector: 0
+    struct.pack_into("<I", hdr, 72, 0xFFFFFFFF)          # "4 billion of them"
+    for i in range(109):
+        struct.pack_into("<I", hdr, 76 + 4 * i, 0xFFFFFFFF)
+    difat = bytearray(512)
+    for i in range(127):
+        struct.pack_into("<I", difat, 4 * i, 0xFFFFFFFF)
+    struct.pack_into("<I", difat, 4 * 127, 0)            # next DIFAT sector: itself
+    return bytes(hdr) + bytes(difat)
+
+
+class _Hung(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise _Hung()
+
+
+import signal  # noqa: E402  (POSIX; the suite runs on macOS)
+signal.signal(signal.SIGALRM, _alarm)
 for label, blob in [
     ("empty input", b""),
     ("not OLE2", b"hello world" * 100),
     ("OLE2 header only", bytes.fromhex("d0cf11e0a1b11ae1") + b"\0" * 500),
     ("truncated container", wrap_ole(build_workbook([]))[:600]),
     ("garbage after a good header", wrap_ole(build_workbook([]))[:512] + os.urandom(2048)),
+    ("a DIFAT chain that loops, with a 4-billion count", cyclic_difat()),
 ]:
+    signal.alarm(10)   # a hang is a failure, not a stuck suite
     try:
         xls.read_sheet(blob, "Data")
         check(False, f"{label}: should have raised")
     except xls.XlsError:
         check(True, f"{label}: raises XlsError")
+    except _Hung:
+        check(False, f"{label}: still running after 10 s (hangs)")
     except Exception as e:  # noqa: BLE001 -- any other type is itself the failure
         check(False, f"{label}: raised {type(e).__name__} instead of XlsError")
+    finally:
+        signal.alarm(0)
 
 try:
     xls.read_sheet(wrap_ole(build_workbook([(0x0203, struct.pack("<HHH", 0, 0, 0)

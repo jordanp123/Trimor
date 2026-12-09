@@ -871,6 +871,28 @@ if (self.SWR.mc) {
     var mcP = self.SWR.mc.run(P({ spending: { strategy: "percent", percent: 0.045, monthly: true } }), data, { method: "parametric", trials: 1000, seed: 3 });
     assert(mcP.successRate >= 0 && mcP.successRate <= 1, "MC parametric monthly runs (mean-rate bucket)");
   }
+
+  // (f) Only what the portfolio pays goes in the bucket. A pension covering part
+  // of the year's spending arrives month by month with the income; it used to
+  // earn bucket interest as if the whole year's spending sat in T-bills.
+  var rf90 = data.cash[data.years.indexOf(1990)];
+  var withPen = P({ spending: { strategy: "percent", percent: 0.04, monthly: true },
+    incomes: [{ amount: 25000, start: 1, end: 30, cola: true, taxed: false }] });
+  var r90 = core.traceHistorical(withPen, data, 1990).rows[0];
+  var paid90 = Math.max(0, Math.min(r90.spend, r90.spend + r90.expense - (r90.income - r90.incomeTax)));
+  assert(near(r90.bucket, core.bucketInterest(paid90, rf90), 1e-6) && r90.bucket < core.bucketInterest(r90.spend, rf90),
+    "monthly bucket interest is earned only on the spending the portfolio paid ($" + Math.round(paid90) +
+    " of $" + Math.round(r90.spend) + ": $" + Math.round(r90.bucket) + ", not $" + Math.round(core.bucketInterest(r90.spend, rf90)) + ")");
+  // A year whose income covers all of its spending puts nothing in the bucket.
+  // (Not every year of this plan: the surplus is reinvested, the balance grows,
+  // and 4% of it eventually outgrows the pension.)
+  var allPen = P({ spending: { strategy: "percent", percent: 0.04, monthly: true },
+    incomes: [{ amount: 100000, start: 1, end: 30, cola: true, taxed: false }] });
+  var covered = core.traceHistorical(allPen, data, 1990).rows.filter(function (r) {
+    return r.income - r.incomeTax >= r.spend + r.expense;
+  });
+  assert(covered.length > 0 && covered.every(function (r) { return r.bucket === 0; }),
+    "a year whose income covers all its spending earns no bucket interest (" + covered.length + " such years)");
 })();
 
 // 7) Social Security inflow lifts success vs. none.
