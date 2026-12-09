@@ -71,6 +71,12 @@ echo "== info toggles (index.html vs ui.js; warnings stay visible) =="
 if python3 "$DIR/tests/info_parity.py"; then :; else fail=1; fi
 echo ""
 
+# Choice fields: a share link's value must be one the page offers, so ui.js's
+# list of allowed values must match index.html's <option>s exactly.
+echo "== choice fields (index.html options vs ui.js SELECT_OPTIONS) =="
+if python3 "$DIR/tests/select_parity.py"; then :; else fail=1; fi
+echo ""
+
 # Guard: every runtime module must actually be referenced by index.html. (The
 # headless bundles load them regardless, so only this catches a missing <script>.)
 echo "== index.html references all runtime scripts =="

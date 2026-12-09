@@ -71,14 +71,85 @@ CACHE = os.path.join(HERE, ".cache")
 # Shiller's last upload would read as disagreement. So the test compares the
 # ADJUSTMENT -- his CAPE.2 / CAPE.1, both from the same day, against our better /
 # standard, both from the same month -- which barely moves with the market. A
-# loose check of his CAPE.1 against Shiller's own catches a level that is
-# simply wrong.
+# check of his CAPE.1 against Shiller's own catches a level that is simply
+# wrong. That gap has to allow for the market's move since Shiller's newest
+# row, and a flat 30% allowance let a wrong (or tampered) sheet move today's
+# CAPE by up to 30%: CAPE 33.5 shipped as 25 lifts the CAPE rule's current
+# rate from 3.24% to 3.75%. So the allowance grows with how old that row is:
+# 10% (his method runs ~4% from Shiller's, plus a few weeks of market) and 5%
+# more per month, never past 30%.
 ERN_SHEET = ("https://docs.google.com/spreadsheets/d/"
              "1QGrMm6XSGWBVLI8I_DOAeJV5whoCnSdmaR8toQB2Jz8"
              "/gviz/tq?tqx=out:csv&sheet=CAPE-based%20Rule&range=B1:D12")
 ERN_MAX_AGE_DAYS = 45   # if his sheet stops updating, fall back rather than freeze
 ERN_MAX_DIVERGENCE = 0.12  # his adjustment vs ours (they agree to ~±3%: 0.898 vs 0.878 in Nov 2026)
-ERN_MAX_LEVEL_GAP = 0.30   # his CAPE.1 vs Shiller's newest CAPE: method (~4%) plus market drift
+ERN_LEVEL_GAP_BASE = 0.10
+ERN_LEVEL_GAP_PER_MONTH = 0.05
+ERN_MAX_LEVEL_GAP = 0.30
+
+
+def level_gap_allowed(fresh_ym, today):
+    """How far ERN's CAPE.1 may sit from Shiller's newest CAPE (see ERN_SHEET)."""
+    age = max(0, (today.year - fresh_ym[0]) * 12 + (today.month - fresh_ym[1]))
+    return min(ERN_MAX_LEVEL_GAP, ERN_LEVEL_GAP_BASE + ERN_LEVEL_GAP_PER_MONTH * age)
+
+
+# History does not change -- the CAPE series included (fetch_data.py's
+# history_unchanged covers the market data). Shiller's workbook is checked only
+# against itself (our computed CAPE vs his CAPE column, both from one file) and
+# a few anchor years, so an edit made consistently to the whole file would pass
+# those. Every January CAPE already shipped must come out within 0.5% of the
+# shipped figure -- except the newest few years, whose 10-year windows end in
+# quarters whose earnings Shiller revises as S&P finalizes them.
+CAPE_HISTORY_TOL = 0.005
+CAPE_REVISABLE_YEARS = 3
+ACCEPT_FLAG = "--accept-history-change"
+
+
+def cape_history_unchanged(years, cape_annual, path=None, accept=False):
+    """Guard: the CAPE history already shipped must come out the same."""
+    path = path or os.path.join(ROOT, "data", "cape-data.json")
+    if not os.path.exists(path):
+        print(f"  [SKIP] no previously shipped {os.path.basename(path)} to compare with")
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        old_idx = {y: i for i, y in enumerate(old["years"])}
+        old_cape = old["capeAnnual"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"FATAL: cannot read the previously shipped {path} to compare CAPE history with ({e!r}).")
+    cutoff = years[-1] - CAPE_REVISABLE_YEARS
+    bad, compared, worst = [], 0, 0.0
+    for i, y in enumerate(years):
+        if y > cutoff or y not in old_idx or old_idx[y] >= len(old_cape):
+            continue
+        a, b = cape_annual[i], old_cape[old_idx[y]]
+        if a is None and b is None:
+            continue
+        if a is None or b is None:
+            bad.append(f"{y}: now {a}, shipped {b}")
+            continue
+        compared += 1
+        rel = abs(a / b - 1)
+        worst = max(worst, rel)
+        if rel > CAPE_HISTORY_TOL:
+            bad.append(f"{y}: now {a:.2f}, shipped {b:.2f} ({(a / b - 1) * 100:+.1f}%)")
+    if not compared:
+        sys.exit(f"FATAL: {path} shares no years with this run; CAPE history could not be compared.")
+    if not bad:
+        print(f"  [PASS] {compared} shipped January CAPEs reproduced (worst {worst * 100:.2f}%, "
+              f"tolerance {CAPE_HISTORY_TOL * 100:.1f}%; {cutoff + 1}+ may still be revised)")
+        return
+    for line in bad[:8]:
+        print(f"  [{'ACCEPTED' if accept else 'FAIL'}] CAPE {line}")
+    if len(bad) > 8:
+        print(f"  ... and {len(bad) - 8} more")
+    if not accept:
+        sys.exit(f"FATAL: {len(bad)} January CAPE value(s) already shipped came out different. If "
+                 "Shiller genuinely revised them, or a method change is deliberate, review the changes "
+                 f"above, re-run with {ACCEPT_FLAG} and commit the regenerated data.")
+    print(f"  [ACCEPTED] {len(bad)} change(s) to shipped CAPE history ({ACCEPT_FLAG})")
 
 # Top U.S. federal statutory corporate income-tax rate by year (step function).
 # Used ONLY to normalize the recent 10-year earnings window to today's rate for
@@ -318,9 +389,9 @@ def pick_current(ern, ratio, std_fresh, better_fresh, fresh_ym, today=None):
     elif abs((ern["cape2"] / ern["cape1"]) / ratio - 1) > ERN_MAX_DIVERGENCE:
         why = (f"ERN adjustment {ern['cape2'] / ern['cape1']:.3f} (CAPE.2/CAPE.1) is more than "
                f"{ERN_MAX_DIVERGENCE:.0%} from ours, {ratio:.3f}")
-    elif abs(ern["cape1"] / std_fresh - 1) > ERN_MAX_LEVEL_GAP:
-        why = (f"ERN CAPE.1 {ern['cape1']} is more than {ERN_MAX_LEVEL_GAP:.0%} from Shiller's "
-               f"{std_fresh:.2f} ({fresh_ym[0]}-{fresh_ym[1]:02d})")
+    elif abs(ern["cape1"] / std_fresh - 1) > level_gap_allowed(fresh_ym, today):
+        why = (f"ERN CAPE.1 {ern['cape1']} is more than {level_gap_allowed(fresh_ym, today):.0%} from "
+               f"Shiller's {std_fresh:.2f} ({fresh_ym[0]}-{fresh_ym[1]:02d})")
     if why:
         print(f"  [warn]  {why}; using computed value")
         return better_fresh, "computed (ERN method)", None, std_fresh
@@ -506,6 +577,8 @@ def main():
         ok = ok and passed
     if not ok:
         sys.exit("FATAL: CAPE sanity checks failed -- not writing data.")
+    print("CAPE history already shipped must come out the same:")
+    cape_history_unchanged(years, capeAnnual, accept=ACCEPT_FLAG in sys.argv)
 
     payload = {
         "meta": {

@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""The choice fields a share link can set must agree between index.html and ui.js.
+
+ui.js resets any value outside SELECT_OPTIONS to the field's default, because a
+value a <select> doesn't offer used to leave it blank while the run quietly used
+a fallback (strategy "x" ran constant-dollar on a spending amount nobody could
+see). That reset is only as good as the list: an <option> added to index.html
+but not to SELECT_OPTIONS would be wiped from every share link, and one in the
+list but not the page would let a link through to a blank dropdown again.
+
+Pure stdlib. Run from anywhere: python3 tests/select_parity.py
+"""
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+ui = open(os.path.join(ROOT, "js", "ui.js"), encoding="utf-8").read()
+fails = []
+
+
+def check(cond, msg):
+    print(("  ok: " if cond else "  FAIL: ") + msg)
+    if not cond:
+        fails.append(msg)
+
+
+block = re.search(r"const SELECT_OPTIONS = \{(.*?)\};", ui, re.S)
+check(block is not None, "ui.js defines SELECT_OPTIONS")
+lists = {}
+if block:
+    for name, body in re.findall(r"(\w+):\s*\[([^\]]*)\]", block.group(1)):
+        lists[name] = re.findall(r'"([^"]*)"', body)
+
+persist = re.search(r"const PERSIST = \[(.*?)\];", ui, re.S)
+persisted = set(re.findall(r'"(\w+)"', persist.group(1))) if persist else set()
+
+for name, values in sorted(lists.items()):
+    check(name in persisted, "%s is a share-link field (in PERSIST)" % name)
+    check(len(values) == len(set(values)) and values, "%s lists each value once" % name)
+    sel = re.search(r'<select[^>]*\bid="%s"[^>]*>(.*?)</select>' % name, html, re.S)
+    if sel:
+        page = re.findall(r'<option[^>]*\bvalue="([^"]*)"', sel.group(1))
+        check(sorted(page) == sorted(values),
+              "%s: ui.js %s == index.html %s" % (name, values, page))
+        default = [v for v, rest in re.findall(r'<option[^>]*\bvalue="([^"]*)"([^>]*)>', sel.group(1))
+                   if "selected" in rest] or page[:1]
+        check(default[0] in values, "%s: the page's default (%s) is an allowed value" % (name, default[0]))
+    else:
+        hidden = re.search(r'<input[^>]*\bid="%s"[^>]*\bvalue="([^"]*)"' % name, html)
+        check(hidden is not None and hidden.group(1) in values,
+              "%s: hidden input's default %s is an allowed value" % (name, hidden.group(1) if hidden else None))
+
+# Every persisted <select> must be covered, or a link could still blank it.
+for name in sorted(persisted):
+    if re.search(r'<select[^>]*\bid="%s"' % name, html):
+        check(name in lists or name == "longevity",
+              "share-link dropdown %s is covered by SELECT_OPTIONS (or longevity's own list)" % name)
+
+print("\nSELECT PARITY: " + ("all checks passed" if not fails else "%d FAILED" % len(fails)))
+sys.exit(1 if fails else 0)

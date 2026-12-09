@@ -27,7 +27,14 @@ this.__SWR_TEST_HASH = "#" + JSON.stringify({
   ssCutYear: "-99999",
   partnerOn: 1,
   partnerAge: "1e308",      // must be clamped when the chart reads it
-  partnerSex: "<img src=x onerror=alert(1)>", // not an option: must stay inert
+  partnerSex: "<img src=x onerror=alert(1)>", // not an option: must stay inert, and reset to the default
+  // Values no dropdown offers. strategy "x" once showed a blank strategy, hid the
+  // spending field and ran constant-dollar on an amount nobody could see; each
+  // of these must come back as its field's default.
+  strategy: "x",
+  sex: "unicorn",
+  inflationMode: "<b>fixed</b>",
+  mcMethod: "__proto__",
   longevity: "__proto__",   // not an option: must fall back to the default setback, never the raw table
   inc: _inc,
   adj: _adj,

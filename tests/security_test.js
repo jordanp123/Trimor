@@ -60,6 +60,14 @@ var _freqBtns = document.getElementById("withdrawFreq").querySelectorAll("button
 A(_freqBtns[1].classList.contains("seg-on") && !_freqBtns[0].classList.contains("seg-on"),
   "restored frequency reflected onto the seg control (Monthly active)");
 
+// Dropdown values the page doesn't offer come back as each field's default,
+// so a link can never run a fallback the reader can't see.
+[["strategy", "constant"], ["sex", "male"], ["partnerSex", "female"], ["inflationMode", "cpi"], ["mcMethod", "varblock"]]
+  .forEach(function (pair) {
+    var v = document.getElementById(pair[0]).value;
+    A(v === pair[1], "a link's unknown " + pair[0] + " is reset to the default " + pair[1] + " (got " + v + ")");
+  });
+
 // years=1e9 / portfolio=Infinity must fail validation, so no simulation ran.
 A(document.getElementById("formMsg").textContent.length > 0, "hostile numbers rejected by validate() (no compute)");
 A(!/%/.test(document.getElementById("successBig").textContent), "no bogus results rendered from hostile input");

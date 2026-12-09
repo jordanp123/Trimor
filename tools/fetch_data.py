@@ -483,6 +483,20 @@ def currency_check(years, today=None):
                       "Results are still correct for the years covered; the newest year is missing."}
 
 
+# Every year of every series must sit inside a range history has never come
+# near the edge of (extremes since 1871: stocks -43.8%..+52.6%, small-cap up to
+# +146.6%, gold up to +126.6%, inflation -15.7%..+20.7%). A new record year
+# still passes; a slipped decimal (23% read as 230% or 2,300%) or a broken parse
+# does not. history_unchanged() cannot see the NEWEST year -- it has no shipped
+# value yet -- and one absurd year would sit in every Monte Carlo draw that
+# happens to pick it.
+PLAUSIBLE = {
+    "stocks": (-0.80, 1.00), "smallcap": (-0.85, 2.50), "bonds": (-0.40, 0.60),
+    "corp": (-0.40, 0.60), "reit": (-0.60, 0.80), "gold": (-0.70, 2.50),
+    "cash": (-0.05, 0.25), "inflation": (-0.30, 0.40),
+}
+
+
 def sanity(years, series, inflation, today=None):
     """Loud assertions so a corrupted download cannot silently ship."""
     idx = {y: i for i, y in enumerate(years)}
@@ -501,7 +515,15 @@ def sanity(years, series, inflation, today=None):
         ("gold/cash null pre-1928",
          all(series["gold"][i] is None and series["cash"][i] is None for i in range(n_ext))),
         ("gold/cash present from 1928", series["gold"][n_ext] is not None and series["cash"][n_ext] is not None),
-        ("cash never absurd (1928+)", all(-0.05 < v < 0.25 for v in series["cash"][n_ext:])),
+    ] + [
+        ("%s within %+.0f%%..%+.0f%% every year (got %s)" % (
+            k, lo * 100, hi * 100,
+            ", ".join("%d: %+.1f%%" % (y, v * 100) for y, v in zip(years, arr) if v is not None and not lo < v < hi)
+            or "ok"),
+         all(v is None or lo < v < hi for v in arr))
+        for k, (lo, hi) in PLAUSIBLE.items()
+        for arr in [inflation if k == "inflation" else series[k]]
+    ] + [
         ("1921 post-war deflation < -4%", I(1921) < -0.04),
         ("1932 Depression deflation < -8%", I(1932) < -0.08),
         ("2022 high inflation 5-9%", 0.05 < I(2022) < 0.09),
@@ -515,18 +537,26 @@ def sanity(years, series, inflation, today=None):
         sys.exit("FATAL: sanity checks failed -- not writing data.")
 
 
-# History does not change. Every year already shipped is a baseline today's run
-# must reproduce, for the parts built from Shiller's workbook: the 1871-1927
-# reconstruction and every year's inflation. crosscheck() cannot do this job --
-# it allows several points a year, because it compares a January-to-January
-# approximation with calendar-year totals -- so a column read slightly wrong
-# would pass it. (Pairing January prices with January instead of December
-# dividend yields, for one, moves pre-1928 stock returns by 0.8pp a year on
-# average.) This would not. 0.25pp a year leaves room for multpl's two-decimal
-# rounding, which data shipped before the switch to Shiller's workbook still
-# carries (worst 0.10pp), and nothing else. Damodaran's returns are not
-# compared: he revises his own tables now and then, and that is his call.
-HISTORY_TOL = 0.0025
+# History does not change. Every value already shipped -- every series, every
+# year -- is a baseline today's run must reproduce. The nightly job puts
+# whatever passes its checks in front of every visitor with no person in the
+# loop, so a source that rewrote the past (a slip, a broken export, or someone
+# who got into it) has to stop the run rather than ship.
+#
+# The other checks cannot do this job. crosscheck() allows several points a
+# year, because it compares a January-to-January approximation with calendar-
+# year totals, and sanity() pins a handful of values. Adding 1.5pp to every
+# Damodaran stock year except the three sanity() pins passed both -- the
+# overlap error even improved -- and lifted the 4% rule from 96.8% to 100%.
+# Pairing the wrong months of Shiller's data, for another, moves pre-1928 stock
+# returns by 0.8pp a year and passes crosscheck() too.
+#
+# Damodaran does revise his own tables now and then. That now stops the
+# nightly run until a person has looked at the change: re-run with
+# --accept-history-change and commit the regenerated data, and the run after
+# compares like with like again. 0.05pp leaves room for a source printing more
+# decimals than before, and for nothing else.
+HISTORY_TOL = 0.0005
 ACCEPT_FLAG = "--accept-history-change"
 
 
@@ -542,24 +572,26 @@ def history_unchanged(years, series, inflation, path=None, accept=False):
     if not os.path.exists(path):
         print(f"  [SKIP] no previously shipped {os.path.basename(path)} to compare with")
         return
+    keys = ["inflation"] + list(COLS)          # every series the file carries
     try:
         with open(path, encoding="utf-8") as f:
             old = json.load(f)
         old_idx = {y: i for i, y in enumerate(old["years"])}
-        old_series = {k: old[k] for k in ("stocks", "bonds", "inflation")}
+        old_series = {k: old[k] for k in keys}
     except (OSError, ValueError, KeyError, TypeError) as e:
         sys.exit(f"FATAL: cannot read the previously shipped {path} to compare history with ({e!r}).")
 
     idx = {y: i for i, y in enumerate(years)}
-    new_series = {"stocks": series["stocks"], "bonds": series["bonds"], "inflation": inflation}
-    spans = {"stocks": (EXT_FIRST, EXT_LAST), "bonds": (EXT_FIRST, EXT_LAST), "inflation": (EXT_FIRST, years[-1])}
+    new_series = dict(series, inflation=inflation)
     bad, compared, worst = [], 0, 0.0
-    for k, (first, last) in spans.items():
-        for y in range(first, last + 1):
-            if y not in idx or y not in old_idx:
+    for k in keys:
+        for y in years:
+            if y not in old_idx:
                 continue                   # a year that is new today has no baseline yet
             a = new_series[k][idx[y]]
             b = old_series[k][old_idx[y]] if old_idx[y] < len(old_series[k]) else None
+            if a is None and b is None:
+                continue                   # e.g. gold before 1928, in both
             if a is None or b is None:
                 bad.append(f"{k} {y}: now {a}, shipped {b}")
                 continue
@@ -579,8 +611,9 @@ def history_unchanged(years, series, inflation, path=None, accept=False):
         print(f"  ... and {len(bad) - 8} more")
     if not accept:
         sys.exit(f"FATAL: {len(bad)} value(s) already shipped came out different. History should "
-                 "not change, so the source or the way it is read has. If a method change is "
-                 f"deliberate, re-run with {ACCEPT_FLAG} and commit the regenerated data.")
+                 "not change, so a source or the way it is read has. If a source genuinely revised "
+                 "past figures (Damodaran does now and then), or a method change is deliberate, "
+                 f"review the changes above, re-run with {ACCEPT_FLAG} and commit the regenerated data.")
     print(f"  [ACCEPTED] {len(bad)} change(s) to shipped history ({ACCEPT_FLAG})")
 
 

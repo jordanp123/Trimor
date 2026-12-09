@@ -623,6 +623,13 @@ function state_worst() {
   el.value = "90000"; fire(el, "input");
   A(cap.hidden === true, "90,000 now runs as asked — no notice, because nothing is clamped");
 
+  // Too few trials is raised, and says so: a share link could carry 100 trials
+  // and a seed hunted for until that small run looked good (80.4% showed 93%).
+  el.value = "100"; fire(el, "input");
+  A(cap.hidden === false && cap.textContent.indexOf("Raised to 2,000") >= 0 && cap.textContent.length < 90,
+    "under the minimum, the notice says the run is raised to 2,000 (" + cap.textContent + ")");
+  A(String(el.min) === "2000", "the input's min advertises the floor (" + el.min + ")");
+
   el.value = "250000"; fire(el, "input");
   A(cap.hidden === false && cap.textContent.indexOf("200,000") >= 0,
     "over the limit, the notice states what will actually run (" + cap.textContent.slice(0, 60) + ")");
@@ -1066,6 +1073,44 @@ A(textOf(document.getElementById("report")).indexOf("retirement simulation repor
   A(g("formMsg").textContent === "" && /^\d+(\.\d)?%$/.test(g("successBig").textContent),
     "and an in-range plan still runs (" + g("successBig").textContent + ")");
   g("runMonteCarlo").checked = true;
+})();
+
+// ===== a Monte Carlo rate carries its margin, and can't come from a tiny run =====
+(function () {
+  var g = function (id) { return document.getElementById(id); };
+  var saved = { mc: g("runMonteCarlo").checked, t: g("mcTrials").value, m: g("mcMethod").value, s: g("mcSeed").value };
+  g("strategy").value = "constant"; fire(g("strategy"), "change");
+  g("initialSpend").value = "50000"; g("years").value = "30"; g("initialValue").value = "1000000";
+  g("runMonteCarlo").checked = true; g("mcMethod").value = "bootstrap"; g("mcTrials").value = "100"; g("mcSeed").value = "1872";
+  fire(g("inputs"), "submit");
+  var mc = SWR.ui.__mc();
+  A(mc && mc.trials === 2000, "a 100-trial request (a link's, say) runs 2,000 trials (" + (mc && mc.trials) + ")");
+  SWR.ui.__setMode("montecarlo");
+  var lbl = g("successLabel").textContent, m = /margin ±(\d+\.\d) points at 95% confidence/.exec(lbl);
+  var textbook = mc ? 196 * Math.sqrt(mc.successRate * (1 - mc.successRate) / mc.trials) : 0;
+  A(m && +m[1] >= Math.floor(textbook * 10) / 10,
+    "the Monte Carlo headline carries its 95% margin, never narrower than the textbook one (" +
+    (m ? m[0] : lbl.slice(0, 80)) + "; textbook ±" + textbook.toFixed(2) + ")");
+  SWR.ui.__setMode("historical");
+  A(g("successLabel").textContent.indexOf("margin") < 0, "...and the historical headline doesn't (it isn't a sample)");
+  g("runMonteCarlo").checked = saved.mc; g("mcTrials").value = saved.t; g("mcMethod").value = saved.m; g("mcSeed").value = saved.s;
+})();
+
+// ===== a huge amount can't freeze the page =====
+// The thousands-separator regex backtracks once per digit for every position:
+// 32,001 digits took 8.8 s per field, and a share link restores four money
+// fields before anything is shown. Absurd lengths are now left as typed.
+(function () {
+  var el = document.getElementById("initialValue"), saved = el.value;
+  var huge = new Array(50001).join("7");
+  el.value = huge;
+  var t0 = Date.now();
+  fire(el, "input");
+  var ms = Date.now() - t0;
+  A(ms < 500 && el.value === huge, "a 50,000-digit amount is left as typed, without freezing the page (" + ms + " ms)");
+  el.value = "1234567"; fire(el, "input");
+  A(el.value === "1,234,567", "ordinary amounts still get their commas (" + el.value + ")");
+  el.value = saved;
 })();
 
 // ===== income and expense rows run as shown, or not at all =====

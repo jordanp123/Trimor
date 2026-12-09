@@ -22,6 +22,22 @@
     "runMonteCarlo", "mcMethod", "mcTrials", "mcBlock", "mcBlockMin", "mcBlockMax", "mcSeed", "targetSuccess",
     "gsolveTarget",
   ];
+  // The values each choice field may hold. A share link can put anything in a
+  // field, and a value a dropdown doesn't offer used to leave it blank while the
+  // run quietly used a fallback: strategy "x" showed no strategy, hid the
+  // spending field, and ran constant-dollar on an amount nobody could see (the
+  // live site headlined "100%"). applyState puts any other value back to the
+  // field's default. tests/select_parity.py keeps these lists equal to the
+  // <option>s in index.html. (withdrawFreqVal is the hidden input behind the
+  // Annual/Monthly toggle; longevity has its own list below.)
+  const SELECT_OPTIONS = {
+    strategy: ["constant", "percent", "cape", "guyton", "vpw"],
+    inflationMode: ["cpi", "fixed"],
+    mcMethod: ["bootstrap", "varblock", "block", "parametric"],
+    sex: ["male", "female", "blended"],
+    partnerSex: ["female", "male", "blended"],
+    withdrawFreqVal: ["annual", "monthly"],
+  };
   // Return-adjustment inputs, mirroring ALLOC. Decimal offsets added to every
   // year's return for that asset class (see core.adjustReturns).
   const ADJ = {
@@ -88,8 +104,16 @@
   // ---------- live thousands separators for the $ inputs ----------
   const MONEY_IDS = ["initialValue", "initialSpend", "spendFloor", "spendCeiling",
                      "loanAmount", "loanExtra", "compPrincipal", "compAddition"];
+  // Longest value worth putting commas into. The separator regex below backtracks
+  // in proportion to the number of digits for EVERY position, so a long enough
+  // string froze the page: 32,001 digits took 8.8 s per field, and a share link
+  // restores four of these fields before anything is shown. Nothing this long is
+  // a usable amount (validate() refuses anything over $10 trillion, 14 digits),
+  // so it is left exactly as typed instead.
+  const MAX_FORMAT_LEN = 40;
   function formatMoneyValue(s) {
     s = String(s == null ? "" : s);
+    if (s.length > MAX_FORMAT_LEN) return s;
     if (/[eE]/.test(s)) return s; // scientific notation: leave as typed (parseFloat handles it)
     s = stripNum(s).replace(/[^0-9.]/g, "");
     if (!s) return "";
@@ -206,6 +230,12 @@
   // Defined by the engine (js/montecarlo.js) and read back here, so the page,
   // the input's max attribute and the sampler cannot disagree about the limit.
   const MAX_TRIALS = SWR.mc.MAX_TRIALS;
+  // Fewest trials a run may use. A share link carries both the trial count and
+  // the seed, and at the old floor of 100 a link's author could try seeds until
+  // a small sample happened to look good: a plan whose Monte Carlo rate is 80.4%
+  // showed 93% that way. 2,000 keeps a run quick while bounding the luck that
+  // can be shopped for, and the rate's margin is shown beside it (mcMargin).
+  const MIN_TRIALS = 2000;
   const MAX_PORTFOLIO = 1e13;  // $10 trillion ceiling guards against overflow/Infinity
   const MAX_NOTE = 24;         // per-row note tag; also caps hash-planted strings
 
@@ -306,6 +336,9 @@
       if (outOfRange(id, 0, 100)) return "Each asset allocation must be between 0% and 100%.";
     }
     const strat = $("strategy").value;
+    // Never reached from a share link (applyState resets an unknown strategy to
+    // the default), but a strategy the page has no panel for must not run.
+    if (SELECT_OPTIONS.strategy.indexOf(strat) < 0) return "Choose a withdrawal strategy.";
     const RANGES = [
       // [input id, what the message calls it, min, max, unit, only checked when in use]
       ["feeRate", "Annual fees", 0, 100, "%", true],
@@ -330,8 +363,7 @@
       if (outOfRange("spendFloor", 0, MAX_PORTFOLIO) || outOfRange("spendCeiling", 0, MAX_PORTFOLIO))
         return "Spending floor and ceiling must be dollar amounts of 0 or more.";
     } else {
-      // Constant-dollar, Guyton-Klinger, and anything unrecognised (which the
-      // engine runs as constant-dollar) all spend this figure.
+      // Constant-dollar and Guyton-Klinger both spend this figure.
       const raw = stripNum($("initialSpend").value).trim(), v = parseFloat(raw);
       if (raw === "" || !isFinite(v) || v < 0) return "Enter your annual spending (a dollar amount, 0 or more).";
     }
@@ -774,19 +806,37 @@
     const el = $("mcTrialsCap");
     const typed = Math.round(num("mcTrials", 10000));
     const over = isFinite(typed) && typed > MAX_TRIALS;
-    el.hidden = !over;
+    const under = isFinite(typed) && typed < MIN_TRIALS;
+    el.hidden = !over && !under;
+    // Short on purpose -- it sits in a narrow column. It has to answer only
+    // "what will actually run", with one clause on why.
     if (over) {
-      // Short on purpose -- it sits in a narrow column. It has to answer only
-      // "what will actually run", with one clause on why more would not help.
       el.textContent = "Capped at " + MAX_TRIALS.toLocaleString("en-US") +
         " — more trials shift the result by under 0.1 points.";
+    } else if (under) {
+      el.textContent = "Raised to " + MIN_TRIALS.toLocaleString("en-US") + " — fewer trials give too rough a rate.";
     }
   }
 
   function clampTrials() {
     let t = Math.round(num("mcTrials", 10000));
     if (!isFinite(t)) t = 10000;
-    return Math.max(100, Math.min(MAX_TRIALS, t));
+    return Math.max(MIN_TRIALS, Math.min(MAX_TRIALS, t));
+  }
+
+  // Monte Carlo's rate is an estimate from a sample of trials, so its 95% margin
+  // goes beside it: a rate from a small run reads as rough, including one found
+  // by trying seeds until a small run happened to look good. Wilson interval,
+  // which stays honest at 0% and 100% (where the textbook formula claims a
+  // margin of zero). The larger side, rounded UP to a tenth of a point, so the
+  // uncertainty is never understated.
+  function mcMargin(rate, n) {
+    if (!(n > 0) || !(rate >= 0 && rate <= 1)) return "";
+    const z = 1.96, z2 = z * z, d = 1 + z2 / n;
+    const center = (rate + z2 / (2 * n)) / d;
+    const half = z * Math.sqrt(rate * (1 - rate) / n + z2 / (4 * n * n)) / d;
+    const m = Math.max(center + half - rate, rate - (center - half)) * 100;
+    return "±" + (Math.ceil(m * 10 - 1e-9) / 10).toFixed(1) + " points";
   }
 
   function runMC(params, data) {
@@ -1392,6 +1442,7 @@
       $("successCard").className = "success-card " + (s.successRate >= 0.95 ? "good" : s.successRate >= 0.75 ? "warn" : "bad");
       let label = s.succeeded.toLocaleString() + " of " + s.total.toLocaleString() + " " + unit + " lasted " + s.years + " years";
       if (s.startYears) label += " · " + cycleCoverage(s);
+      if (s.mode === "montecarlo") label += " · margin " + mcMargin(s.successRate, s.total) + " at 95% confidence";
       // A variable plan that DID fail carries both risks, so name the second
       // one here -- otherwise the pay cut disappears the moment ruin appears.
       if (variable) {
@@ -1793,6 +1844,11 @@
     // A setback the select doesn't offer would leave it showing nothing while
     // the chart quietly used the default; show the default it actually uses.
     if (LONGEVITY_OPTIONS.indexOf($("longevity").value) < 0) $("longevity").value = String(LONGEVITY_DEFAULT);
+    // The same for every other choice field (see SELECT_OPTIONS): the default
+    // goes back in, so what runs is what shows -- panels and spending field too.
+    for (const id in SELECT_OPTIONS) {
+      if (SELECT_OPTIONS[id].indexOf(String($(id).value)) < 0) $(id).value = DEFAULT_STATE[id];
+    }
     // Cap the row count so a hostile hash can't spawn a million DOM nodes.
     // Notes are optional trailing strings (older links lack them); anything
     // non-string from a crafted hash is dropped, and length is capped.
@@ -1869,7 +1925,8 @@
   }
   function rptResults(rpt, label, s, isMC) {
     const sec = rptSection(label);
-    rptKV(sec, "Success rate", fmtRate(s.successRate) + "% — " + s.succeeded + " of " + s.total + (isMC ? " trials" : " cycles") + " lasted the full " + s.years + " years");
+    rptKV(sec, "Success rate", fmtRate(s.successRate) + "% — " + s.succeeded + " of " + s.total + (isMC ? " trials" : " cycles") + " lasted the full " + s.years + " years" +
+      (isMC ? " (margin " + mcMargin(s.successRate, s.total) + " at 95% confidence)" : ""));
     if (!isMC && (s.indeterminate || s.truncatedFailures)) {
       rptKV(sec, "Cycle accounting",
         s.fullCycles + " fully observed, " + s.truncatedFailures +
@@ -2247,6 +2304,7 @@
     // One source of truth for the limit: the engine defines it, the input's
     // max advertises it, and the hint explains it when exceeded.
     $("mcTrials").max = String(MAX_TRIALS);
+    $("mcTrials").min = String(MIN_TRIALS);
     $("mcTrials").addEventListener("input", renderTrialsCap);
     renderTrialsCap();
     $("ybyStart").addEventListener("change", ybyRender);
@@ -2374,6 +2432,7 @@
     __solveCheck: (check) => { state.solveCheck = check; noteSolveShortfall(); },
     __info: () => INFO.map((pair) => pair.slice()),
     __mcPending: () => !!state.mcStarted,
+    __setMode: (m) => setMode(m),
     __ybyCsvText: (tr, age) => ybyCsvText(tr, age),
     __csvCell: (v, dp) => csvCell(v, dp),
     __yby: () => state.yby,

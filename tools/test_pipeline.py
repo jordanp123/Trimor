@@ -177,9 +177,12 @@ check(2025 in dyield and 2026 not in dyield and 2026 in price and 2027 not in pr
 
 print("== history already shipped must come out the same ==")
 yrs = list(range(fd.EXT_FIRST, 1931))
-base = {"years": yrs, "stocks": [0.05] * len(yrs), "bonds": [0.03] * len(yrs),
-        "inflation": [0.02] * len(yrs), "cash": [None] * 57 + [0.01] * 3}
-ser = {k: list(base[k]) for k in ("stocks", "bonds", "cash")}
+n_pre = 1928 - fd.EXT_FIRST                       # years before Damodaran's series begin
+dam_only = lambda v: [None] * n_pre + [v] * (len(yrs) - n_pre)
+base = {"years": yrs, "stocks": [0.05] * len(yrs), "bonds": [0.03] * len(yrs), "inflation": [0.02] * len(yrs),
+        "cash": dam_only(0.01), "gold": dam_only(0.04), "corp": dam_only(0.035),
+        "reit": dam_only(0.06), "smallcap": dam_only(0.08)}
+ser = {k: list(base[k]) for k in fd.COLS}
 with tempfile.TemporaryDirectory() as tmp:
     path = os.path.join(tmp, "market-data.json")
     with open(path, "w") as fh:
@@ -203,13 +206,82 @@ with tempfile.TemporaryDirectory() as tmp:
     i2[yrs.index(1929)] += 0.004
     check(not guard(ser, i2), "inflation that changed in a shipped year stops the run")
     i3 = list(base["inflation"])
-    i3[yrs.index(1909)] += 0.001
-    check(guard(ser, i3), "a 0.10pp difference (multpl's rounding) passes")
+    i3[yrs.index(1909)] += 0.0003
+    check(guard(ser, i3), "a 0.03pp difference (a source printing more decimals) passes")
+    i4 = list(base["inflation"])
+    i4[yrs.index(1909)] += 0.001
+    check(not guard(ser, i4), "0.10pp now stops it: the shipped data is Shiller's own, so multpl's rounding allowance is gone")
     s3 = {k: list(v) for k, v in ser.items()}
     s3["cash"][yrs.index(1929)] = 0.02
-    check(guard(s3, list(base["inflation"])), "Damodaran's own series are not held to it (he revises them)")
+    check(not guard(s3, list(base["inflation"])),
+          "a Damodaran series changed in a shipped year stops the run too (a revision is accepted by a person)")
+    s4 = {k: list(v) for k, v in ser.items()}
+    for y in (1929, 1930):                        # the review's attack: +1.5pp, sparing the pinned 1928
+        s4["stocks"][yrs.index(y)] += 0.015
+    check(not guard(s4, list(base["inflation"])), "+1.5pp on Damodaran's stock years (the attack the review ran) stops it")
     check(guard({k: v + [0.07] for k, v in ser.items()}, list(base["inflation"]) + [0.03], years=yrs + [1931]),
           "a year that is new today has no baseline and passes")
+
+
+print("== every year inside a plausible range ==")
+# The newest year has no shipped value for history_unchanged to hold it to, so a
+# slipped decimal there is caught by the per-series ranges in sanity().
+with open(os.path.join(os.path.dirname(HERE), "data", "market-data.json"), encoding="utf-8") as fh:
+    doc_r = json.load(fh)
+yrs_r, infl_r = doc_r["years"], list(doc_r["inflation"])
+ser_r = {k: list(doc_r[k]) for k in fd.COLS}
+
+
+def sane(series, inflation):
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            fd.sanity(yrs_r, series, inflation, date(2026, 12, 9))
+        return True
+    except SystemExit:
+        return False
+
+
+check(sane(ser_r, infl_r), "the committed dataset sits inside every range (record years included)")
+for label, key, year, value in (("stocks +230% in the newest year (a slipped decimal)", "stocks", yrs_r[-1], 2.3),
+                                ("gold's 1979 +126.55% read as +1,266%", "gold", 1979, 12.655),
+                                ("a -95% bond year", "bonds", 1990, -0.95)):
+    bent = {k: list(v) for k, v in ser_r.items()}
+    bent[key][yrs_r.index(year)] = value
+    check(not sane(bent, infl_r), "stops the run: %s" % label)
+bent_i = list(infl_r)
+bent_i[-1] = 2.68
+check(not sane(ser_r, bent_i), "stops the run: the newest inflation read as +268%")
+
+
+print("== CAPE history already shipped must come out the same ==")
+cyrs = list(range(1871, 2026))
+cbase = {"years": cyrs, "capeAnnual": [None] * 10 + [15.0 + (i % 20) for i in range(len(cyrs) - 10)]}
+cser = list(cbase["capeAnnual"])
+with tempfile.TemporaryDirectory() as tmp:
+    cpath = os.path.join(tmp, "cape-data.json")
+    with open(cpath, "w") as fh:
+        json.dump(cbase, fh)
+
+    def cguard(vals, accept=False):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                fc.cape_history_unchanged(cyrs, vals, path=cpath, accept=accept)
+            return True
+        except SystemExit:
+            return False
+    check(cguard(cser), "an identical CAPE series passes")
+    c2 = list(cser)
+    c2[cyrs.index(1950)] *= 1.02
+    check(not cguard(c2), "a 1950 CAPE 2% off stops the run")
+    check(cguard(c2, accept=True), "...unless the change is accepted on purpose")
+    c3 = list(cser)
+    c3[cyrs.index(2024)] *= 1.02
+    check(cguard(c3), "the newest %d years may still move (Shiller revises recent earnings)" % fc.CAPE_REVISABLE_YEARS)
+    c4 = list(cser)
+    c4[cyrs.index(1885)] *= 1.004
+    check(cguard(c4), "a 0.4% difference (rounding) passes")
+    c5 = [v * 0.93 if v is not None and y < 2010 else v for y, v in zip(cyrs, cser)]
+    check(not cguard(c5), "every pre-2010 CAPE lowered 7% -- inside the anchors' slack -- stops it")
 
 
 print("== CAPE: nominal and real earnings give the same answer ==")
@@ -239,21 +311,31 @@ print("== CAPE: ERN's fresh figure against Shiller's older one ==")
 # move in between as disagreement -- and, past 0.95 on the shipped/standard
 # ratio, stopped the deploy. November 2026 figures: ours 0.8776 = 34.55 / 39.37.
 today = date(2026, 11, 30)
-ratio, std_fresh, better_fresh, fym = 0.8776, 39.37, 34.55, (2026, 11)
+ratio, std_fresh, better_fresh = 0.8776, 39.37, 34.55
 
 
-def pick(ern):
+def pick(ern, fym=(2026, 11)):
     with contextlib.redirect_stdout(io.StringIO()):
         return fc.pick_current(ern, ratio, std_fresh, better_fresh, fym, today)
 
 
-up = {"asOf": today, "cape1": 45.28, "cape2": 40.66}   # the market 15% higher than at Shiller's upload
-used, src, as_of, std_ref = pick(up)
+up = {"asOf": today, "cape1": 45.28, "cape2": 40.66}   # the market 15% above Shiller's figure
+used, src, as_of, std_ref = pick(up, fym=(2026, 9))    # ...whose newest row is two months old
 check(src.startswith("ERN") and used == 40.66 and std_ref == 45.28,
-      "a 15% market move since Shiller's upload still takes ERN's fresh value")
+      "a 15% market move over the two months since Shiller's newest row still takes ERN's fresh value")
 check(used < std_ref and 0.7 < used / std_ref < 0.95,
       "...and the shipped checks compare it with his same-day standard (%.3f), not Shiller's older one (%.3f)"
       % (used / std_ref, used / std_fresh))
+# How far ERN's level may sit from Shiller's grows with the age of Shiller's
+# newest row. A flat 30% let a wrong (or tampered) sheet move today's CAPE that
+# far even when Shiller's figure was current.
+check(pick(up)[1].startswith("computed"),
+      "but 15% away from Shiller's figure for the same month falls back (allowance 10%)")
+check(pick({"asOf": today, "cape1": 29.5, "cape2": 26.48})[1].startswith("computed"),
+      "a sheet moved 25% lower, adjustment intact, falls back while Shiller's figure is current")
+allow = [fc.level_gap_allowed(f, today) for f in ((2026, 11), (2026, 9), (2025, 1))]
+check(abs(allow[0] - 0.10) < 1e-12 and abs(allow[1] - 0.20) < 1e-12 and abs(allow[2] - 0.30) < 1e-12,
+      "the allowance is 10%%, plus 5 points a month, at most 30%% (%s)" % ", ".join("%.0f%%" % (a * 100) for a in allow))
 for label, ern in (("a typo in CAPE.2 (adjustment 0.63 vs ours 0.88)", {"asOf": today, "cape1": 37.3, "cape2": 23.48}),
                    ("both figures half again too high", {"asOf": today, "cape1": 55.95, "cape2": 50.22}),
                    ("a sheet 60 days old", {"asOf": date(2026, 10, 1), "cape1": 37.3, "cape2": 33.48}),

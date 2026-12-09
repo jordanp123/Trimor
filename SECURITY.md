@@ -135,7 +135,14 @@ renders bogus results. Run it with `sh tests/run.sh`.
   sources over certificate-verified HTTPS with redirects refused and response
   sizes capped, validates the parsed numbers against independent anchors,
   writes atomically, and exits non-zero on any doubt — so a failed fetch skips
-  the rebuild and the site keeps serving the last-known-good data. One URL is
+  the rebuild and the site keeps serving the last-known-good data. Because the
+  data reaches visitors with no person in the loop, it also refuses any change
+  to figures it has already shipped (every series, and the CAPE history) until
+  an operator reviews and accepts it: a source that rewrote the past — by
+  mistake or because someone got into it — would otherwise bend every result.
+  The newest year, which has no shipped value yet, must sit inside a plausible
+  range for its series. Big ERN's sheet may move today's CAPE only within a
+  margin that widens with the age of Shiller's newest data. One URL is
   not pinned: each upload of Robert Shiller's workbook gets a new address, so
   `tools/shiller.py` reads it from his page, and accepts it only on the pinned
   file host, under his account, with the expected file name. The workbook is a
