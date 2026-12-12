@@ -23,6 +23,10 @@
     edge proxies (Cloudflare bot detection) inject a nonce-bearing inline
     script that must pass BOTH policies; the app itself still ships zero
     inline scripts.
+
+    frame-ancestors (clickjacking protection) is deliberately absent here:
+    browsers ignore it in a <meta> policy and log an error on every load
+    saying so. nginx.conf sends it in the header, the only place it works.
   -->
   <meta http-equiv="Content-Security-Policy" content="
     default-src 'none';
@@ -37,7 +41,6 @@
     child-src 'none';
     base-uri 'none';
     form-action 'none';
-    frame-ancestors 'none';
   " />
   <meta name="referrer" content="no-referrer" />
   <title>WebSWR — Safe Withdrawal Rate & Monte Carlo</title>

@@ -11,6 +11,12 @@ _inc[2] = [1000, 1, 5, 1, "", 999];
 _inc[3] = [1000, 1, 5, 1, "", { valueOf: 1 }];
 _inc[4] = [1000, 1, 5, 1, "", -1];
 _inc[5] = [1000, 1, 5, 1, "", 1];   // a VALID code: must still be honoured (Pension)
+// Values that make String() and unary + THROW (toString isn't a function), and
+// a row that isn't a list. Either used to stop the link restore partway: later
+// rows were silently dropped and invalid dropdown values were never reset.
+_inc[6] = [{ toString: "x" }, 1, 5, 1, "", { toString: "x" }];
+_inc[7] = null;
+_inc[8] = [1234, 1, 5, 1, "after-junk", 1]; // must still load after both
 var _adj = new Array(100000).fill([0, 1e308, 1, 50, 1]);
 _adj[0] = [0, 1e308, 1, 50, 1, { evil: 1 }]; // non-string note -> must be dropped, not stringified
 this.__SWR_TEST_HASH = "#" + JSON.stringify({
@@ -35,6 +41,9 @@ this.__SWR_TEST_HASH = "#" + JSON.stringify({
   sex: "unicorn",
   inflationMode: "<b>fixed</b>",
   mcMethod: "__proto__",
+  // The LAST field a link restores, holding a value String() throws on: with
+  // the reset of invalid dropdowns after the loop, the throw used to skip it.
+  gsolveTarget: { toString: "x" },
   longevity: "__proto__",   // not an option: must fall back to the default setback, never the raw table
   inc: _inc,
   adj: _adj,

@@ -60,8 +60,17 @@ var _freqBtns = document.getElementById("withdrawFreq").querySelectorAll("button
 A(_freqBtns[1].classList.contains("seg-on") && !_freqBtns[0].classList.contains("seg-on"),
   "restored frequency reflected onto the seg control (Monthly active)");
 
+// A value String() throws on, and a row that isn't a list, must not stop the
+// restore partway: the rows after them still load.
+(function () {
+  var rows = document.getElementById("incomeRows").querySelectorAll(".flowrow"), found = false;
+  for (var i = 0; i < rows.length; i++) if (rows[i].querySelector(".f-note").value === "after-junk") found = true;
+  A(found, "a row after a poisoned row and a null row still loads (the restore no longer stops partway)");
+})();
+
 // Dropdown values the page doesn't offer come back as each field's default,
-// so a link can never run a fallback the reader can't see.
+// so a link can never run a fallback the reader can't see -- even when the link
+// also carries a value that used to make the restore throw before this reset.
 [["strategy", "constant"], ["sex", "male"], ["partnerSex", "female"], ["inflationMode", "cpi"], ["mcMethod", "varblock"]]
   .forEach(function (pair) {
     var v = document.getElementById(pair[0]).value;

@@ -323,6 +323,13 @@
     const v = parseFloat(raw);
     return !isFinite(v) || v < lo || v > hi;
   };
+  // For the calculators, whose answer is only ever for the figures typed: a
+  // cleared field, and a count that must be whole (years, compounding).
+  const blankField = (id) => stripNum($(id).value).trim() === "";
+  const wholeIn = (id, lo, hi) => {
+    const raw = stripNum($(id).value).trim(), v = Number(raw);
+    return raw !== "" && Number.isInteger(v) && v >= lo && v <= hi;
+  };
 
   function validate() {
     // RANGES. Every number here reaches the engine as typed, so one outside
@@ -1669,6 +1676,11 @@
     if (!(principal > 0) || !isFinite(principal) || principal > MAX_PORTFOLIO) {
       m.textContent = "Enter a loan amount between $1 and $10 trillion."; m.className = "formmsg"; return;
     }
+    // A cleared field is refused rather than run as a stand-in nobody can see:
+    // a cleared interest rate ran as 0%, understating the interest, and a
+    // cleared term ran as 30 years.
+    if (blankField("loanApr")) { m.textContent = "Enter an interest rate (0 for an interest-free loan)."; m.className = "formmsg"; return; }
+    if (blankField("loanTerm")) { m.textContent = "Enter the loan's term in years."; m.className = "formmsg"; return; }
     if (!(months >= 1)) { m.textContent = "Enter a term of at least 1 month."; m.className = "formmsg"; return; }
     // The schedule clamps these itself (100 years, 0-100% APR). Refuse instead,
     // so the answer on screen is always for the loan that was typed.
@@ -1720,9 +1732,12 @@
     }
     // Same rule as the loan: the calculator clamps these, so refuse rather than
     // show a result for a different rate, term or compounding than was typed.
+    // Cleared fields are refused too (a cleared rate ran as 5%, cleared years
+    // as 5), and the counts must be whole: 2.5 years used to run as 3.
+    if (blankField("compRate")) { m.textContent = "Enter a growth rate (0 for none)."; m.className = "formmsg"; return; }
     if (outOfRange("compRate", 0, 100)) { m.textContent = "Rate must be between 0% and 100%."; m.className = "formmsg"; return; }
-    if (outOfRange("compYears", 1, SWR.compound.MAX_YEARS)) { m.textContent = "Years must be between 1 and " + SWR.compound.MAX_YEARS + "."; m.className = "formmsg"; return; }
-    if (outOfRange("compTimes", 1, SWR.compound.MAX_TIMES)) { m.textContent = "Compounding must be between 1 and " + SWR.compound.MAX_TIMES + " times a year."; m.className = "formmsg"; return; }
+    if (!wholeIn("compYears", 1, SWR.compound.MAX_YEARS)) { m.textContent = "Years must be between 1 and " + SWR.compound.MAX_YEARS + ", in whole years."; m.className = "formmsg"; return; }
+    if (!wholeIn("compTimes", 1, SWR.compound.MAX_TIMES)) { m.textContent = "Compounding must be between 1 and " + SWR.compound.MAX_TIMES + " times a year, a whole number."; m.className = "formmsg"; return; }
     m.textContent = "";
     state.compound = SWR.compound.grow({
       principal, annual,
@@ -1831,43 +1846,66 @@
     NOT_RUN_INPUTS.forEach((id) => { if (id in live) o[id] = live[id]; else delete o[id]; });
     return location.href.split("#")[0] + "#" + encodeState(o);
   }
+  // A share link is untrusted JSON, so a value can be anything -- including an
+  // object whose toString isn't a function, on which String() and unary +
+  // THROW. That used to stop applyState partway (loadHash swallows the error):
+  // the reset of invalid dropdown values below never ran, and every later
+  // field and all income/expense rows were silently dropped, so a shared plan
+  // could open without its pension (random hostile links hit this 14 times in
+  // 100). Only plain strings, numbers and booleans are read; anything else
+  // counts as absent.
+  const plain = (v) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : undefined);
+  const numOf = (v) => { v = plain(v); return v === undefined ? NaN : +v; };
   function applyState(o) {
-    PERSIST.forEach((id) => {
-      if (!(id in o)) return;
-      const e = $(id); if (!e) return;
-      if (e.type === "checkbox") e.checked = !!(+o[id]); else e.value = String(o[id]);
-    });
-    // Links made before #planYear existed carried it as `py`. A plausible
-    // integer year only; anything else leaves the field at this year.
-    const py = +o.py;
-    if (!("planYear" in o) && Number.isInteger(py) && py >= 2000 && py <= 2200) $("planYear").value = String(py);
-    // A setback the select doesn't offer would leave it showing nothing while
-    // the chart quietly used the default; show the default it actually uses.
-    if (LONGEVITY_OPTIONS.indexOf($("longevity").value) < 0) $("longevity").value = String(LONGEVITY_DEFAULT);
-    // The same for every other choice field (see SELECT_OPTIONS): the default
-    // goes back in, so what runs is what shows -- panels and spending field too.
-    for (const id in SELECT_OPTIONS) {
-      if (SELECT_OPTIONS[id].indexOf(String($(id).value)) < 0) $(id).value = DEFAULT_STATE[id];
+    try {
+      PERSIST.forEach((id) => {
+        const v = id in o ? plain(o[id]) : undefined;
+        if (v === undefined) return;
+        const e = $(id); if (!e) return;
+        if (e.type === "checkbox") e.checked = !!(+v); else e.value = String(v);
+      });
+      // Links made before #planYear existed carried it as `py`. A plausible
+      // integer year only; anything else leaves the field at this year.
+      const py = numOf(o.py);
+      if (!("planYear" in o) && Number.isInteger(py) && py >= 2000 && py <= 2200) $("planYear").value = String(py);
+      // Cap the row count so a hostile hash can't spawn a million DOM nodes.
+      // Notes are optional trailing strings (older links lack them); anything
+      // non-string from a crafted hash is dropped, and length is capped. A row
+      // that isn't a list is skipped; the rows after it still load.
+      const noteOf = (x) => (typeof x === "string" ? x.slice(0, MAX_NOTE) : "");
+      clearRows("incomeRows");
+      (Array.isArray(o.inc) ? o.inc.slice(0, MAX_FLOWS) : []).forEach((a) => {
+        if (!Array.isArray(a)) return;
+        addFlowRow($("incomeRows"), false, { amount: numOf(a[0]), start: numOf(a[1]), end: numOf(a[2]), cola: !!numOf(a[3]),
+          kind: "income", note: noteOf(a[4]),
+          // No 6th element (links older than income sources) or junk => Soc. Sec.,
+          // taxed and cut: the conservative reading of an income whose type we
+          // were never told. Opening an old link can therefore show a LOWER
+          // success rate than it did -- that is the correction, not a regression.
+          src: INCOME_SOURCES[numOf(a[5])] || "ss" });
+      });
+      clearRows("adjustRows");
+      (Array.isArray(o.adj) ? o.adj.slice(0, MAX_FLOWS) : []).forEach((a) => {
+        if (!Array.isArray(a)) return;
+        // 2 = tax-free income. A legacy 1 (from before income here was taxed) reads
+        // as taxed Income: the conservative reading of an income whose tax status we
+        // were never told -- the same rule as an income row with no Source.
+        const k = numOf(a[0]);
+        addFlowRow($("adjustRows"), true, { kind: k === 2 ? "taxfree" : k === 1 ? "income" : "expense",
+          amount: numOf(a[1]), start: numOf(a[2]), end: numOf(a[3]), cola: !!numOf(a[4]), note: noteOf(a[5]) });
+      });
+    } finally {
+      // Whatever happened above, no choice field is left holding a value it
+      // doesn't offer. A setback the select doesn't offer would leave it
+      // showing nothing while the chart quietly used the default; show the
+      // default it actually uses.
+      if (LONGEVITY_OPTIONS.indexOf($("longevity").value) < 0) $("longevity").value = String(LONGEVITY_DEFAULT);
+      // The same for every other choice field (see SELECT_OPTIONS): the default
+      // goes back in, so what runs is what shows -- panels and spending field too.
+      for (const id in SELECT_OPTIONS) {
+        if (SELECT_OPTIONS[id].indexOf(String($(id).value)) < 0) $(id).value = DEFAULT_STATE[id];
+      }
     }
-    // Cap the row count so a hostile hash can't spawn a million DOM nodes.
-    // Notes are optional trailing strings (older links lack them); anything
-    // non-string from a crafted hash is dropped, and length is capped.
-    const noteOf = (x) => (typeof x === "string" ? x.slice(0, MAX_NOTE) : "");
-    clearRows("incomeRows");
-    (Array.isArray(o.inc) ? o.inc.slice(0, MAX_FLOWS) : []).forEach((a) =>
-      addFlowRow($("incomeRows"), false, { amount: +a[0], start: +a[1], end: +a[2], cola: !!+a[3], kind: "income", note: noteOf(a[4]),
-        // No 6th element (links older than income sources) or junk => Soc. Sec.,
-        // taxed and cut: the conservative reading of an income whose type we
-        // were never told. Opening an old link can therefore show a LOWER
-        // success rate than it did -- that is the correction, not a regression.
-        src: INCOME_SOURCES[+a[5]] || "ss" }));
-    clearRows("adjustRows");
-    (Array.isArray(o.adj) ? o.adj.slice(0, MAX_FLOWS) : []).forEach((a) =>
-      // 2 = tax-free income. A legacy 1 (from before income here was taxed) reads
-      // as taxed Income: the conservative reading of an income whose tax status we
-      // were never told -- the same rule as an income row with no Source.
-      addFlowRow($("adjustRows"), true, { kind: +a[0] === 2 ? "taxfree" : +a[0] === 1 ? "income" : "expense",
-        amount: +a[1], start: +a[2], end: +a[3], cola: !!+a[4], note: noteOf(a[5]) }));
   }
   function loadHash() {
     if (!location.hash || location.hash.length < 2) return false;

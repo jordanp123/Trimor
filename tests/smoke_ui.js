@@ -1354,6 +1354,16 @@ A(textOf(document.getElementById("report")).indexOf("retirement simulation repor
     "a 150% rate is refused, not run as 100%");
   A(comp(function () { g("compYears").value = "500"; }).indexOf("Years must be between 1 and 200") >= 0, "500 years is refused, not run as 200");
   A(comp(function () { g("compTimes").value = "0"; }).indexOf("between 1 and 365 times") >= 0, "compounding 0 times a year is refused, not run as 1");
+  // A calculator's answer is only for the figures typed: no stand-in for a
+  // cleared field, and no silent rounding of a count that must be whole.
+  A(loan(function () { g("loanApr").value = ""; }).indexOf("Enter an interest rate") >= 0 && g("loanPayment").textContent === "UNTOUCHED",
+    "a cleared interest rate is refused, not run as 0%");
+  A(loan(function () { g("loanTerm").value = ""; }).indexOf("term in years") >= 0, "a cleared term is refused, not run as 30 years");
+  A(comp(function () { g("compYears").value = "2.5"; }).indexOf("in whole years") >= 0 && g("compFv").textContent === "UNTOUCHED",
+    "2.5 years is refused, not run as 3");
+  A(comp(function () { g("compTimes").value = "12.5"; }).indexOf("a whole number") >= 0, "compounding 12.5 times a year is refused, not run as 13");
+  A(comp(function () { g("compRate").value = ""; }).indexOf("Enter a growth rate") >= 0, "a cleared rate is refused, not run as 5%");
+  A(comp(function () { g("compYears").value = ""; }).indexOf("in whole years") >= 0, "cleared years are refused, not run as 5");
   loan(function () {}); comp(function () {});
 })();
 

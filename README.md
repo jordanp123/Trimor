@@ -47,6 +47,12 @@ You can also just open `index.html` from disk (`file://`). Everything works; the
 only difference is that browsers block Web Workers on `file://`, so Monte Carlo
 and the solver automatically run on the main thread instead.
 
+A local copy will also show a notice that its data hasn't been refreshed, once
+the committed data is more than three days old. That's accurate, not a fault:
+the data files in the repo are a snapshot until you re-run the pipeline (see
+[How the data is built](#how-the-data-is-built)); a deployed copy refreshes
+nightly and never shows it unless that refresh stops.
+
 There is **no build step** — the scripts are plain classic `<script>` files.
 
 ## Host it yourself

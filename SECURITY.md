@@ -33,14 +33,19 @@ arguments, and no `innerHTML` / `outerHTML` / `insertAdjacentHTML` /
 shell and Help text, which contain no user data. (Verified by grep; a regression
 would show up immediately.)
 
-**Strict Content-Security-Policy** (in `index.html`, and recommended as a header
-too — see Deployment):
+**Strict Content-Security-Policy**, sent as a header by the deployment (see
+Deployment), with a `<meta>` copy in `index.html` for hosts that send none:
 
 ```
 default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:;
-font-src 'self'; connect-src 'self'; worker-src 'self'; object-src 'none';
-child-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';
+font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self';
+object-src 'none'; child-src 'none'; base-uri 'none'; form-action 'none';
+frame-ancestors 'none';
 ```
+
+`frame-ancestors` is in the header only: browsers ignore it in a `<meta>`
+policy (and log an error saying so on every load), so the copy in `index.html`
+leaves it out.
 
 - `script-src 'self'` with **no `'unsafe-eval'`** — even if an injection were
   found, the browser would refuse to run eval’d script. (The header policy also
@@ -50,7 +55,9 @@ child-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';
   beacon (a POST to `/cdn-cgi/*`, answered at the edge) can work for
   security/WAF purposes; the app itself contains no network code, and the
   origin server rejects every non-GET/HEAD request with a 405.
-- `frame-ancestors 'none'` — cannot be framed (clickjacking).
+- `frame-ancestors 'none'` — cannot be framed (clickjacking). Header only, as
+  above; a copy served from a host that sends no CSP header has no framing
+  protection, which is the hosting operator's to add.
 - `base-uri 'none'`, `form-action 'none'`, `object-src 'none'` — close common
   bypasses.
 
@@ -65,12 +72,26 @@ malformed hash is silently ignored. The parsed object is consumed against a
 **whitelist** of known input ids; values are written only to form fields
 (`input.value`, which never executes) and coerced to numbers for the engine.
 There is **no recursive merge** of the parsed object into anything, so
-`__proto__`/`constructor` payloads cannot pollute prototypes.
+`__proto__`/`constructor` payloads cannot pollute prototypes. Only plain
+strings, numbers and booleans are read; any other value counts as absent, and a
+row that isn't a list is skipped. (An object whose `toString` isn't a function
+makes `String()` throw, and once stopped the restore partway: every later field
+and all income/expense rows were silently dropped. Random hostile links hit
+that 14 times in 100.)
 
-**Unknown enum values degrade safely.** A hash that sets an unexpected strategy,
-Monte-Carlo method, or inflation mode falls through to a safe default rather than
-erroring (the engine’s `switch` has a `default`, and Monte Carlo validates the
-method against an allow-list).
+**Unknown choice values are put back to the default.** A value a dropdown
+doesn't offer used to leave it blank while the run fell back to a default
+nobody could see: strategy `"x"` hid the spending field and ran constant-dollar
+on an amount the reader couldn't see, under a "100%" headline. The restore now
+resets any such value to the field's default, so the field shows what runs;
+`validate()` refuses a strategy it has no panel for; and `tests/select_parity.py`
+keeps the allowed values equal to the `<option>`s in `index.html`.
+
+**Monte Carlo can't be cherry-picked through a link.** A link carries the seed
+and the trial count, and at 100 trials a link's author could try seeds until a
+small run looked good (a plan whose rate is 80.4% showed 93%). At least 2,000
+trials run whatever a link asks, and every Monte Carlo rate shows its 95%
+margin beside it, on screen and in the printed report.
 
 **Out-of-range numbers are refused, not run.** A share link is not only an
 injection or DoS channel: it can also carry numbers that make a failing plan
@@ -80,8 +101,11 @@ a 200%/−100% allocation ran as a leveraged portfolio. `validate()` therefore
 checks every engine input that is in use against its meaningful range
 (allocations, fees, tax, each strategy's parameters, floor and ceiling, fixed
 inflation, block length) and refuses the run with a message naming the field —
-never clamping silently, so what runs is always what is on screen. A blank or
-unreadable spending figure is asked for rather than run as $0. As a last line
+never clamping silently, so what runs is always what is on screen. Income and
+expense rows are held to the same rule: a negative amount (a link's −$5,000
+pension once ran as +$5,000 of income), a missing or fractional year, or a last
+year before the first is refused, naming the row. A blank or unreadable
+spending figure is asked for rather than run as $0. As a last line
 of defence the engine fails any year whose arithmetic is not a number, so a
 `NaN` can never be scored as "survived".
 
@@ -97,7 +121,8 @@ allocation:
 | Income / adjustment rows | ≤ **50** each | `applyState` slices the arrays |
 | Retirement length (N) | ≤ dataset length (155 years with data through 2025; one more each year) | `validate()` + clamp in `buildParams` |
 | Starting portfolio | finite, ≤ $10T | `validate()` (rejects `Infinity`) |
-| Monte Carlo trials | ≤ **200,000** | `clampTrials` **and** a hard cap inside `mc.run` |
+| Monte Carlo trials | ≤ **200,000** (and ≥ 2,000, against cherry-picked seeds) | `clampTrials` **and** a hard cap inside `mc.run` |
+| Money-field comma formatting | ≤ **40** characters; longer is left as typed (the separator regex is quadratic: 32,001 digits froze the page for 8.8 s per field) | `formatMoneyValue` |
 | Monte Carlo a share link may start on its own | ≤ **3,000,000** trial-years (trials × years) | `LINK_MC_BUDGET` in `run()` |
 | Bisection solvers | ≤ **40** iterations, capped in the engine (28–30 by default, 18–22 for Monte Carlo) | `solveSpending`, `solveGuardrail` |
 
