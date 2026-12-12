@@ -136,7 +136,14 @@ opening a link runs Monte Carlo automatically only up to 3,000,000 trial-years
 These bounds are exercised by an automated test: `tests/security_test.js` loads
 the whole app with a hostile hash (100,000 income rows, `years: 1e9`,
 `initialValue: 1e400`, `trials: 1e9`) and asserts the app neither hangs nor
-renders bogus results. Run it with `sh tests/run.sh`.
+renders bogus results. `tests/fuzz_links.py` adds 41 more hostile links, each a
+fresh page load: five hand-built worst cases (every field poisoned, null, 5,000
+digits long or the wrong type, and the exact shape of the half-applied-restore
+bug) plus a seeded random batch. Each must be refused or run cleanly, leave no
+dropdown blank, and restore completely: every row that is a list becomes a row,
+and every plain value reaches its field (money fields, which the page reformats
+with commas, aside). Run against the code before the restore fix, 24 of the 41
+fail. Run it all with `sh tests/run.sh`.
 
 ## Privacy
 

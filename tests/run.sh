@@ -71,6 +71,15 @@ echo "== info toggles (index.html vs ui.js; warnings stay visible) =="
 if python3 "$DIR/tests/info_parity.py"; then :; else fail=1; fi
 echo ""
 
+# Share links are untrusted input: a fixed set of hostile links (hand-built worst
+# cases plus a seeded random batch), one fresh page load each. Every load must be
+# refused or run cleanly -- no crash, no NaN on screen, no blank dropdown -- and
+# must restore the link completely. Random links are how a restore that stopped
+# partway (silently dropping every income/expense row) was found.
+echo "== share-link fuzz (hostile links, one page load each) =="
+if python3 "$DIR/tests/fuzz_links.py"; then :; else fail=1; fi
+echo ""
+
 # Choice fields: a share link's value must be one the page offers, so ui.js's
 # list of allowed values must match index.html's <option>s exactly.
 echo "== choice fields (index.html options vs ui.js SELECT_OPTIONS) =="
