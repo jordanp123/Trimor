@@ -57,6 +57,14 @@ echo "== signed-commit gate (only commits signed by a trusted key deploy) =="
 if bash "$DIR/tests/signed_deploy_test.sh"; then :; else fail=1; fi
 echo ""
 
+# Base-image age: pulling an image its publisher has retired succeeds every
+# night, so the update scripts must say when the nginx they build on has stopped
+# being rebuilt. Runs that check's exact text from both scripts against a
+# stand-in for podman/docker (neither is needed here).
+echo "== base-image age check (an image nobody rebuilds is reported) =="
+if bash "$DIR/tests/base_image_age_test.sh"; then :; else fail=1; fi
+echo ""
+
 # Worker parity: Monte Carlo options must survive every hop from the page
 # to the engine. The engine tests call mc.run directly, so nothing else in
 # this suite ever crosses the postMessage boundary where a field can be

@@ -58,7 +58,7 @@ There is **no build step** — the scripts are plain classic `<script>` files.
 ## Host it yourself
 
 The repo ships the production deployment two equivalent ways — a hardened
-`nginxinc/nginx-unprivileged` container behind a `cloudflared` tunnel, refreshed
+`nginx/nginx-unprivileged` container behind a `cloudflared` tunnel, refreshed
 daily (fetch → verify every new commit is signed by a key you listed → regenerate
 market/CAPE data → rebuild → restart):
 
@@ -116,8 +116,10 @@ share links (hand-built worst cases plus a seeded random batch, so a failure
 reproduces exactly) and checks that each is refused or runs cleanly, and that
 the link was restored in full: every row, and every value the page doesn't
 deliberately reformat (money fields) or reset (an unknown dropdown choice). Alongside them, Python checks keep the Docker and
-Podman deployments in step, and a deploy-gate test runs the update scripts'
-signature check against real signed, unsigned and foreign-signed commits.
+Podman deployments in step, a deploy-gate test runs the update scripts'
+signature check against real signed, unsigned and foreign-signed commits, and
+another checks that those scripts warn when the nginx image they build on has
+stopped being updated.
 
 ## How the data is built
 

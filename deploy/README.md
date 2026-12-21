@@ -205,6 +205,20 @@ and once that build's data is more than three days old the page itself shows a
 notice that its automatic update has probably stopped. The journal above says
 why.
 
+Every run also logs how long ago the nginx base image was last rebuilt. That
+normally happens weekly, so once it is more than 30 days the line becomes a
+`WARNING` and the closing `=== OK` line repeats it: the image has probably moved
+or been retired, and pulling it no longer brings security fixes. The deploy
+itself carries on. The warning only goes to the log, because the public page is
+no place to announce it, so look now and then:
+
+```sh
+grep -E 'base image|=== OK|ABORTED' ~/webswr/update.log | tail -2
+```
+
+The nightly run never replaces the installed script itself. When a commit changes
+`bin/webswr-update.sh`, re-run `install.sh` once that commit has been deployed.
+
 ## Signed commits (the deploy gate)
 
 The nightly job deploys whatever is on the repo's branch, so without a check a
@@ -496,7 +510,8 @@ that `update.log` is written owner-only (0600) for the same reason.
 - **The `.build` unit** exists so a cold `systemctl --user start
   webswr-website.service` works without a manual build. The updater rebuilds the
   same tag with `--pull` each morning, which is what keeps the nginx base image
-  patched.
+  patched for as long as upstream keeps rebuilding it (the updater warns when
+  that stops — see [The daily refresh](#the-daily-refresh)).
 - **SELinux** (Fedora/RHEL): these units mount no host volumes, so the usual
   `:z`/`:Z` relabeling issue does not arise.
 - **Rootful Podman** works too: put the units in `/etc/containers/systemd/`, use

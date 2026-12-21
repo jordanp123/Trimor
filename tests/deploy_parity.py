@@ -139,6 +139,16 @@ cmd = re.search(r"command:\s*(.+)", tun_c)
 check(cmd and val(tun_q, "Exec") == [cmd.group(1).strip()],
       "tunnel: same command in both (%s)" % (cmd.group(1).strip() if cmd else "?"))
 
+print("\n== base image ==")
+# A short name ("nginx/...") is looked up through the host's registry settings,
+# and the nginxinc/ address was retired in October 2026: pulls from it still
+# succeed but bring no more security updates.
+bases = re.findall(r"^FROM\s+(\S+)", read("Dockerfile"), re.M)
+check(bases and all(re.match(r"[a-z0-9-]+(\.[a-z0-9-]+)+/", b) for b in bases),
+      "the Dockerfile names its registry in full (%s)" % ", ".join(bases))
+check(not any("nginxinc/" in b for b in bases),
+      "the Dockerfile does not use the retired nginxinc/ address")
+
 print("\n== network topology ==")
 back_q = quadlet(("deploy", "quadlet", "webswr-backend.network"))
 egress_q = quadlet(("deploy", "quadlet", "webswr-egress.network"))
@@ -198,6 +208,26 @@ for label, sh in (("docker", d_sh), ("podman", p_sh)):
     check(len(calls) == 1 and 'check_signers "$SIGNERS"' in sh
           and sh.index('check_signers "$SIGNERS"') < calls[0] < sh.index("rm -rf css"),
           "%s: trust list checked, then the checkout verified, before the webroot is touched" % label)
+
+# The base-image age check is shared code too (tests/base_image_age_test.sh runs
+# it). It has to read the image's date after the build has fetched it and before
+# the prune can delete it, and the run must not end without reporting it.
+def age_check(sh):
+    m = re.search(r"^# >>> base-image age check.*?^# <<< base-image age check[^\n]*\n", sh, re.M | re.S)
+    return m.group(0) if m else ""
+
+
+check(age_check(d_sh) and age_check(d_sh) == age_check(p_sh),
+      "both scripts carry the base-image age check, byte-identical")
+for label, sh, build, prune_cmd in (
+    ("docker", d_sh, "docker compose build --pull", "docker system prune -f -a"),
+    ("podman", p_sh, "podman build --pull", "podman system prune -f -a"),
+):
+    steps = [sh.rfind(s) for s in (
+        "\n" + build, '\nBASE_REPORT="$(base_image_report %s ' % label, "\n" + prune_cmd,
+        '\necho "$BASE_REPORT"\n', "with a WARNING (line above) ===")]
+    check(-1 not in steps and steps == sorted(steps),
+          "%s: build, read the base image's age, prune, then report it beside the OK line" % label)
 
 # The webroot is rebuilt from the same list, and the same fetch outputs return.
 d_rm = re.search(r"rm -rf (css [^\n]+)", d_sh).group(1)

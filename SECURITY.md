@@ -206,6 +206,14 @@ passed. `tests/signed_deploy_test.sh` runs the gate's exact code against real
 signed, unsigned and foreign-signed commits. Setup: "Signed commits" in
 `deploy/README.md`.
 
+**A base image that stops being updated is reported.** The nightly rebuild pulls
+the nginx image afresh, but that brings security fixes only while its publisher
+keeps updating that address: a pull from a retired one succeeds all the same. So
+both update scripts log when the image was last rebuilt, and warn once that is
+more than 30 days ago or can't be determined (`tests/base_image_age_test.sh` runs
+that code). The Dockerfile gives the image's full address, registry included, so
+the host's own registry settings can't decide where it comes from.
+
 The app is safe opened directly, but when hosting it, also send these as **HTTP
 response headers** (a header CSP is stronger than the `<meta>` fallback, and
 `frame-ancestors` — the clickjacking protection — only works as a header).

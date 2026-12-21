@@ -205,6 +205,52 @@ sync_verified_checkout() {
 }
 # <<< signed-commit gate ------------------------------------------------------
 
+# >>> base-image age check ----------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the gate
+# above: deploy_parity.py compares the two copies, and base_image_age_test.sh
+# runs this exact text against a stand-in for podman and docker.
+#
+# Why: a pull fetches whatever the tag points at, and it succeeds just the same
+# once nobody updates that tag any more. In October 2026 the nginx image moved
+# to a new Docker Hub address and the old one was frozen; this job kept
+# rebuilding on the frozen copy and logging OK. The image is normally rebuilt
+# every week, so a month without a new build means its updates have stopped.
+#
+# It warns and never aborts: refusing to deploy would leave the same old nginx
+# running and stop the daily data refresh as well. An age that can't be worked
+# out is reported as a warning too, never passed over.
+BASE_IMAGE_MAX_DAYS=30
+
+# base_image FILE -- the image a Dockerfile builds on (its last FROM line).
+base_image() {
+  sed -n 's/^FROM[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' "$1" | tail -1
+}
+
+# base_image_report ENGINE IMAGE -- print one line saying when IMAGE was last
+# rebuilt, going by the copy ENGINE (podman or docker) has stored. The line
+# starts with WARNING if that is too long ago or can't be determined.
+base_image_report() {
+  local image="$2" age days
+  # "DAYS DATE", or nothing at all if any step here fails.
+  age="$("$1" image inspect "$image" 2>/dev/null | python3 -c '
+import datetime, json, sys
+built = datetime.datetime.strptime(json.load(sys.stdin)[0]["Created"][:10], "%Y-%m-%d").date()
+print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
+' 2>/dev/null || true)"
+  days="${age%% *}"
+  case "$days" in
+    ""|*[!0-9]*)
+      echo "WARNING: could not tell when the base image was last rebuilt (${image:-no FROM line in the Dockerfile}) -- check that it still gets security updates" ;;
+    *)
+      if [ "$days" -gt "$BASE_IMAGE_MAX_DAYS" ]; then
+        echo "WARNING: the base image $image was last rebuilt $days days ago (${age#* }) -- it has probably stopped getting security updates; check its registry page for a notice that it moved or was retired"
+      else
+        echo "base image: $image, rebuilt $days days ago (${age#* })"
+      fi ;;
+  esac
+}
+# <<< base-image age check ----------------------------------------------------
+
 # The trust list sits with root's other config, outside the webroot.
 SIGNERS="$HOME/.config/webswr/allowed_signers"
 check_signers "$SIGNERS"
@@ -275,9 +321,19 @@ docker compose up -d
 # the log a verifiable timeline of every change that reached production.
 echo "deployed commit: $(git -C "$CHECKOUT" rev-parse HEAD)"
 docker compose images
+# How old is the nginx underneath? Read it before the prune can delete the base
+# image; it is logged last, beside the OK line, where it can't scroll away.
+# Docker's builder doesn't list the base images it uses, so fetch it by name.
+BASE_IMAGE="$(base_image "$BASE/Dockerfile")"
+docker pull --quiet "$BASE_IMAGE" >/dev/null || true
+BASE_REPORT="$(base_image_report docker "$BASE_IMAGE")"
 
 docker system prune -f -a
 
-echo "=== OK $(date -u +%FT%TZ) ==="
+echo "$BASE_REPORT"
+case "$BASE_REPORT" in
+  WARNING*) echo "=== OK $(date -u +%FT%TZ), with a WARNING (line above) ===" ;;
+  *)        echo "=== OK $(date -u +%FT%TZ) ===" ;;
+esac
 exit 0
 }
