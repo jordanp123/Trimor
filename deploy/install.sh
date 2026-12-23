@@ -298,5 +298,5 @@ Next steps (rootless, run as this user):
 
   Check:  systemctl --user status webswr-website webswr-cloudflared
   Logs:   journalctl --user -u webswr-website -u webswr-cloudflared -f
-  Deploy log: $BASE_DIR/update.log
+  Deploy log: $BASE_DIR/update.log   (the current one; earlier ones are in $BASE_DIR/logs)
 EOF

@@ -97,18 +97,49 @@ case "$SUBPATH" in
   *[!A-Za-z0-9._-]*|""|*..*) echo "FATAL: SUBPATH must be a plain path segment (A-Za-z0-9._- and no '..') or '.'" >&2; exit 1 ;;
 esac
 
-# ── Self-logging: every run (timer or manual) appends to $BASE/update.log with
-# a start banner, an OK/ABORTED end line, and the deployed commit + image id --
-# so a silent abort or a tampered deploy is visible in one glance at the log,
-# not just as mysteriously stale data. Size-rotated in place (no logrotate
-# dependency); the log stays out of the build context (allowlist .dockerignore).
-LOG="$BASE/update.log"
-if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then mv -f "$LOG" "$LOG.1"; fi
-# Owner-only: the log carries paths, commit ids and image ids, and a host that
-# runs several stacks has other service accounts that have no business reading
-# them. Create it before the redirect so `tee` never makes it 0644 first.
-[ -f "$LOG" ] || : > "$LOG"
-chmod 600 "$LOG" "$LOG.1" 2>/dev/null || true
+# >>> log file ----------------------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh: deploy_parity.py
+# compares the two copies, and update_log_test.sh runs them on chosen dates.
+#
+# Every run, by timer or by hand, is written down: a start line, the deployed
+# commit and images, and an OK or ABORTED line. So a run that stopped halfway, or
+# a deploy that shouldn't have happened, shows at a glance and not just as
+# mysteriously stale data.
+#
+# A new file starts every week (or day, or month: LOG_PERIOD in config.webswr), so
+# that none gets too long to read. They are in logs/, the newest 60 are kept, and
+# update.log is a link to the current one. None of this gets into the image: a
+# build sees only what .dockerignore lets through.
+open_log() {
+  local dir="$BASE/logs" day weekday now name old
+  read -r day weekday now <<< "$(date -u '+%F %u %s')"
+  case "$(cfg LOG_PERIOD)" in
+    day*|daily*) name="$day" ;;
+    month*)      name="${day%-*}" ;;
+    *) now=$((now - (weekday - 1) * 86400))   # Monday. (-d is Linux's way, -r the Mac's.)
+       name="week-of-$(date -u -d "@$now" +%F 2>/dev/null || date -u -r "$now" +%F)" ;;
+  esac
+  LOG="$dir/$name.log"
+
+  # Owner-only: the logs carry paths, commit ids and image ids, and a host that runs
+  # several stacks has other accounts that have no business reading them.
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  # An update.log that is a file, not a link, is from the time when there was only
+  # one (or an editor replaced the link). Nothing is thrown away: it moves to logs/.
+  for old in "$BASE/update.log.1" "$BASE/update.log"; do
+    if [ -f "$old" ] && [ ! -L "$old" ]; then
+      cat "$old" >> "$dir/until-$day.log"
+      rm -f "$old"
+    fi
+  done
+  if [ -s "$LOG" ]; then echo >> "$LOG"; else : > "$LOG"; fi   # a blank line between runs
+  chmod 600 "$dir"/*.log
+  ln -sfn "logs/$name.log" "$BASE/update.log"
+  ls -1t "$dir"/*.log | tail -n +61 | while IFS= read -r old; do rm -f "$old"; done
+}
+open_log
+# <<< log file ----------------------------------------------------------------
 exec > >(tee -a "$LOG") 2>&1
 echo "=== update run started $(date -u +%FT%TZ) (podman, rootless) ==="
 trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ) ==="' ERR
@@ -283,7 +314,7 @@ print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
 # <<< base-image age check ----------------------------------------------------
 
 # >>> going live --------------------------------------------------------------
-# Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the two
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the three
 # blocks above: deploy_parity.py compares the two copies, and update_run_test.sh
 # runs both scripts start to finish through every failure handled here.
 #

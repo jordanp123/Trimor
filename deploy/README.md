@@ -187,8 +187,8 @@ no longer runs as root.
 
 `bin/webswr-update.sh` is the rootless counterpart of the repo-root `update.sh`:
 same `config.webswr` parsing and validation, same logging (start banner,
-`ABORTED` line with exit code, deployed commit + image ids, size-rotated
-`update.log` in the webroot), same fetch ordering and symlink-guarded copy-back.
+`ABORTED` line with exit code, deployed commit + image ids), same fetch ordering
+and symlink-guarded copy-back.
 It differs only where rootless requires it — no `setpriv`, no `chown`. It refuses
 to run as root. Like `update.sh`, it deploys only commits signed by a key you
 have listed — see [Signed commits](#signed-commits-the-deploy-gate).
@@ -202,6 +202,18 @@ systemctl --user list-timers webswr-update.timer  # when is it next due?
 Run it directly with `WEBSWR_BASE=/path/to/webroot ~/.local/bin/webswr-update.sh`
 if your webroot is not `~/webswr` (the timer needs nothing extra — the unit
 carries the path).
+
+**The log** starts a new file every week. `~/webswr/update.log` always leads to the
+current one, and earlier ones are in `~/webswr/logs/`, named after their Monday; the
+newest 60 are kept. A night adds about 150 lines. For shorter or longer files, set
+`LOG_PERIOD` in `config.webswr` to `day` or `month`, which takes effect with the next
+run.
+
+```sh
+tac ~/webswr/update.log | sed '/=== update run started/q' | tac   # only the latest run
+grep -hE '=== OK|ABORTED' $(ls -tr ~/webswr/logs/*.log) | tail -30 # one line per run
+ls ~/webswr/logs                                                  # earlier weeks
+```
 
 **A new image has to prove itself.** It can start and still not work, so after
 restarting a container on its new image the script keeps looking at it: it has to
@@ -632,7 +644,7 @@ systemctl --user list-timers webswr-update.timer
 
 **Host hygiene** for a machine running several service accounts: keep the deploy
 account's home unreadable by its siblings (`chmod 750 /home/webswr`), and note
-that `update.log` is written owner-only (0600) for the same reason.
+that only their owner can read the update logs (0600), for the same reason.
 
 ## Gotchas
 

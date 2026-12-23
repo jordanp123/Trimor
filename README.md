@@ -122,7 +122,8 @@ deliberately reformat (money fields) or reset (an unknown dropdown choice). Alon
 Podman deployments in step, a deploy-gate test runs the update scripts'
 signature check against real signed, unsigned and foreign-signed commits, and
 another checks that those scripts warn when the nginx image they build on has
-stopped being updated. Two more cover the containers themselves: one works out
+stopped being updated, and a third that their log starts a new file each week
+without losing a line. Two more cover the containers themselves: one works out
 what the system-call filters would answer, for calls that must be refused and for
 calls the programs need; the other runs both update scripts from start to finish
 through about 20 situations, such as a new image that crashes or never answers. No test

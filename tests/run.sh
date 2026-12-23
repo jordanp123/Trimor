@@ -65,6 +65,12 @@ echo "== base-image age check (an image nobody rebuilds is reported) =="
 if bash "$DIR/tests/base_image_age_test.sh"; then :; else fail=1; fi
 echo ""
 
+# The nightly job's log: a new file each week (or day, or month), and never a lost
+# line. Runs the code that both update scripts carry on chosen dates.
+echo "== update logs (a new file each week, nothing lost) =="
+if bash "$DIR/tests/update_log_test.sh"; then :; else fail=1; fi
+echo ""
+
 # System-call filters: each container may make only the calls its program needs.
 # Works out what the kernel would answer from the real filter files, for calls
 # that must be refused (this year's kernel break-outs among them) and for calls

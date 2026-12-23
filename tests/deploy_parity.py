@@ -211,7 +211,6 @@ for label, needle in (
     ("logs ABORTED with the exit code", r"ABORTED \(exit"),
     ("records the deployed commit", r"deployed commit:"),
     ("logs an OK banner", r"=== OK "),
-    ("rotates its own log", r"update\.log"),
     ("refuses a hostile SUBPATH", r"SUBPATH must be a plain path segment"),
     ("fetches into a throwaway staging dir", r"mktemp -d"),
     ("refuses symlinked fetch output", r"is missing or not a regular file"),
@@ -270,17 +269,21 @@ for label, sh in (("docker", d_sh), ("podman", p_sh)):
           and sh.index('check_signers "$SIGNERS"') < calls[0] < sh.index("rm -rf css"),
           "%s: trust list checked, then the checkout verified, before the webroot is touched" % label)
 
-# Two more pieces of shared code: the base-image age check, and the part that puts
-# an image live and goes back if it doesn't work. (base_image_age_test.sh runs the
-# first by itself, update_run_test.sh runs both as part of whole runs.)
+# Three more pieces of shared code: the log file, the base-image age check, and the
+# part that puts an image live and goes back if it doesn't work. (update_log_test.sh
+# and base_image_age_test.sh run the first two by themselves; update_run_test.sh runs
+# all of them as part of whole runs.)
 def shared(sh, name):
     m = re.search(r"^# >>> %s.*?^# <<< %s[^\n]*\n" % (name, name), sh, re.M | re.S)
     return m.group(0) if m else ""
 
 
-for name in ("base-image age check", "going live"):
+for name in ("log file", "base-image age check", "going live"):
     check(shared(d_sh, name) and shared(d_sh, name) == shared(p_sh, name),
           "both scripts carry the \"%s\" block, byte-identical" % name)
+check(all(re.search(r'^# <<< log file[^\n]*\nexec > >\(tee -a "\$LOG"\) 2>&1\necho "=== update run started ', sh, re.M)
+          for sh in (d_sh, p_sh)),
+      "both scripts write to that log from the start line on")
 
 # Podman's containers read their filters from here. They have to be in place
 # before a unit that names them, or a restart in between would fail.
@@ -294,6 +297,8 @@ check(0 < inst.find('CONF_DIR="${HOME}/.config/webswr"\n') < copy < inst.find(' 
 handed, back = d_sh.find('\nchown -R "$APP_UID:$APP_UID" ./*'), re.search(r"^chown -R root:root [^#\n]*\bdeploy\b", d_sh, re.M)
 check(back and 0 < handed < back.start() < d_sh.index("\nput_live docker website "),
       "docker: only root can write to the filters in the webroot")
+check(back and re.search(r"\blogs\b", back.group(0) + d_sh[back.end():d_sh.index("\n", back.end())].split("#")[0]),
+      "docker: the logs go back to root as well")
 
 # try.sh starts a second copy of each container by hand to try the filters. That
 # proves something only if the copies are set up like the real ones.

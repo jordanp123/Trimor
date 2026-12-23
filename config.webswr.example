@@ -64,3 +64,8 @@ STACK_NAME=WebSWR
 # webswr.example.com. Changing this rebuilds the image on the next run;
 # remember to point the Cloudflare tunnel route at the matching hostname/path.
 SUBPATH=webswr
+
+# How long the updater writes to one log file before it starts a new one: day,
+# week or month. (Anything else counts as week.) A night adds about 150 lines.
+# The files are in logs/ in the webroot; update.log is a link to the current one.
+LOG_PERIOD=week
