@@ -65,6 +65,21 @@ echo "== base-image age check (an image nobody rebuilds is reported) =="
 if bash "$DIR/tests/base_image_age_test.sh"; then :; else fail=1; fi
 echo ""
 
+# System-call filters: each container may make only the calls its program needs.
+# Works out what the kernel would answer from the real filter files, for calls
+# that must be refused (this year's kernel break-outs among them) and for calls
+# nginx and cloudflared can't do without.
+echo "== system-call filters (what each container may ask of the kernel) =="
+if python3 "$DIR/tests/seccomp_test.py"; then :; else fail=1; fi
+echo ""
+
+# Nightly runs, start to finish: a new image that crashes, never answers or never
+# connects must be replaced by the last one that worked, and the log must say so.
+# Runs both update scripts as they are, with stand-ins for podman and docker.
+echo "== nightly update runs (a new image that doesn't work is taken back) =="
+if bash "$DIR/tests/update_run_test.sh"; then :; else fail=1; fi
+echo ""
+
 # Worker parity: Monte Carlo options must survive every hop from the page
 # to the engine. The engine tests call mc.run directly, so nothing else in
 # this suite ever crosses the postMessage boundary where a field can be

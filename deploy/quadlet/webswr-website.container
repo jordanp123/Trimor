@@ -21,8 +21,17 @@ NetworkAlias=website
 User=17001
 Group=17001
 ReadOnly=true
+# Unless told not to, Podman adds writable folders to a read-only container (/tmp,
+# /var/tmp, /run, /dev, /dev/shm), and a file dropped in the first three can be run
+# as a program. The Tmpfs= lines below are all that nginx writes to.
+ReadOnlyTmpfs=false
 NoNewPrivileges=true
 DropCapability=ALL
+# The system calls nginx may make: Podman's default minus what nginx never uses
+# (made by deploy/seccomp/make_filters.py). install.sh puts the file here, outside
+# the webroot and the checkout, so the nightly job can't change it. If the file is
+# missing, the container doesn't start.
+SeccompProfile=%h/.config/webswr/seccomp-nginx.json
 
 # Using Podman UserNS remapping as well for added assurance over UID/GID overlap. Make sure /etc/subuid and
 # /etc/subgid have enough range to accomodate or the container will not start. If that happens, increase

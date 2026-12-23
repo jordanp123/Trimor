@@ -214,6 +214,37 @@ more than 30 days ago or can't be determined (`tests/base_image_age_test.sh` run
 that code). The Dockerfile gives the image's full address, registry included, so
 the host's own registry settings can't decide where it comes from.
 
+**Each container may make only the system calls its program needs.** Containers
+share the host's kernel, so a kernel flaw is the usual way out of one, and it is
+reached through system calls. Podman and Docker already refuse the calls that no
+ordinary container needs. `deploy/seccomp/` holds a stricter list for each
+program: Podman's own minus more than 70 calls that nginx or cloudflared never
+makes, with sockets and a few other calls limited to the forms they use. Neither
+can create a namespace, the first step of many kernel break-outs. nginx can't open
+a connection at all, so its isolation no longer rests on the network settings
+alone. In the Podman deployment the lists sit outside the webroot and the
+checkout, like the list of trusted keys, and only `install.sh` replaces them.
+`tests/seccomp_test.py` works out what the kernel would answer, both for calls
+that must be refused (those behind this year's kernel break-outs among them) and
+for calls the programs can't do without; `deploy/seccomp/try.sh` tries both lists
+on the real host. This is a second line of defence: a flaw in a call that a
+program does need stays open until the host is patched.
+
+**A new image has to prove itself.** Both images are refreshed every night, and a
+new one can start and still not work. So each container has to stay up on its new
+image and do its job (the site answers, the tunnel reports a connection) within a
+minute. Otherwise the last image that worked is put back and the run ends in
+`ABORTED`. `tests/update_run_test.sh` runs both update scripts from start to finish
+through about 20 situations, with stand-ins for Podman and Docker.
+
+**Nothing to spare, in builds or at run time.** Building the site's image only
+copies files, so builds get no network and, under Podman, no privileges, in case a
+base image ever brings build commands of its own along (`ONBUILD`). nginx can write
+only to three size-limited in-memory folders mounted `noexec`, and the tunnel
+nowhere; Docker also leaves both a 64 MB `/dev/shm`, likewise `noexec`. The
+tunnel's status page, which cloudflared otherwise shows to every container on its
+networks, can be read only from inside its own container.
+
 The app is safe opened directly, but when hosting it, also send these as **HTTP
 response headers** (a header CSP is stronger than the `<meta>` fallback, and
 `frame-ancestors` — the clickjacking protection — only works as a header).

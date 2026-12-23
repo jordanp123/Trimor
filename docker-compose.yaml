@@ -8,6 +8,10 @@ services:
   website:
     build:
       context: .
+      # The Dockerfile only copies files, so nothing needs to run during a build.
+      # Should a base image ever bring build commands of its own (ONBUILD), they
+      # get no network.
+      network: none
       args:
         SUBPATH: ${SUBPATH:-webswr}
     container_name: ${STACK_NAME:-WebSWR}
@@ -16,6 +20,9 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges=true
+      # The system calls nginx may make: the usual default minus what nginx never
+      # uses (made by deploy/seccomp/make_filters.py). Relative to this file.
+      - seccomp=deploy/seccomp/nginx.json
     cap_drop:
       - ALL
     deploy:
@@ -45,8 +52,12 @@ services:
       - ALL
     security_opt:
         - no-new-privileges=true
+        - seccomp=deploy/seccomp/tunnel.json
     restart: unless-stopped
-    command: tunnel run
+    # --metrics: the status page. Left alone, cloudflared shows it to every
+    # container on both networks; here only its own container can read it. The
+    # nightly job asks it whether the tunnel is connected.
+    command: tunnel --metrics 127.0.0.1:20241 run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN}
     networks:

@@ -41,8 +41,16 @@ ACCEPTED_DIFFS = """
   - podman has no chown block: rootless maps UIDs through subuid, and image
     content arrives via COPY at build time.
   - the tunnel token is a podman secret rather than .env.
-  - podman adds image rollback; compose relies on `up -d` keeping the old
-    container when a build fails.
+  - which image to go back to: podman marks the last one that worked with a
+    "last-good" name, because a reboot rebuilds the site on its own. Compose
+    never does that, so it goes back to what was running; a second name would not
+    survive docker's prune anyway.
+  - podman reads the system-call filters from ~/.config/webswr, where only
+    install.sh writes them; compose reads them from the webroot, so there they
+    change with the (signed) checkout.
+  - podman needs ReadOnlyTmpfs=false, or it adds writable folders from which
+    programs can be run. Docker adds only /dev/shm (64 MB, noexec).
+  - podman also builds without capabilities; docker's builder has no such option.
   - podman adds UserNS=auto:size=N per container (a private, non-overlapping
     host UID range each). Compose has no per-service equivalent, so this is
     podman-only hardening rather than drift. It costs (containers x size)
@@ -78,7 +86,8 @@ def val(pairs, key):
     return [v for k, v in pairs if k == key]
 
 
-compose = read("docker-compose.yaml")
+# Without its comments, or a setting that was commented out would still be found.
+compose = re.sub(r"(?m)^\s*#.*\n|[ \t]+#.*$", "", read("docker-compose.yaml"))
 site_c = compose_service(compose, "website")
 tun_c = compose_service(compose, "cloudflare_tunnel")
 site_q = quadlet(("deploy", "quadlet", "webswr-website.container"))
@@ -95,6 +104,15 @@ for label, cblock, qpairs, uid_default in (
           "%s: all capabilities dropped in both" % label)
     check("no-new-privileges" in cblock and val(qpairs, "NoNewPrivileges") == ["true"],
           "%s: no-new-privileges in both" % label)
+    # Without these the engine's own, much wider filter applies, and nothing else
+    # would show the difference.
+    kind = "nginx" if label == "website" else "tunnel"
+    check("- seccomp=deploy/seccomp/%s.json\n" % kind in cblock
+          and val(qpairs, "SeccompProfile") == ["%%h/.config/webswr/seccomp-%s.json" % kind]
+          and os.path.isfile(os.path.join(ROOT, "deploy", "seccomp", kind + ".json")),
+          "%s: its own system-call filter in both (deploy/seccomp/%s.json)" % (label, kind))
+    check(val(qpairs, "ReadOnlyTmpfs") == ["false"],
+          "%s: podman adds no writable folders of its own" % label)
     # compose carries the UID as a ${VAR:-default}; the quadlet as a literal
     # (install.sh writes the real value at install time from config.webswr).
     m = re.search(r"user:\s*\"?\$\{[A-Z_]+:-(\d+)\}", cblock)
@@ -131,6 +149,8 @@ check(set(ctmp) == set(qtmp), "website: same tmpfs mount points (%s)" % ", ".joi
 for mp, opts in ctmp.items():
     check(qtmp.get(mp) == opts, "website: tmpfs %s has identical options in both" % mp)
 
+check("tmpfs:" not in tun_c and not val(tun_q, "Tmpfs"), "tunnel: neither gives it a writable folder")
+
 # image + command for the tunnel (the site image is built from the Dockerfile)
 img = re.search(r"image:\s*(\S+)", tun_c)
 check(img and img.group(1) in val(tun_q, "Image")[0],
@@ -138,6 +158,13 @@ check(img and img.group(1) in val(tun_q, "Image")[0],
 cmd = re.search(r"command:\s*(.+)", tun_c)
 check(cmd and val(tun_q, "Exec") == [cmd.group(1).strip()],
       "tunnel: same command in both (%s)" % (cmd.group(1).strip() if cmd else "?"))
+# The status page: for the tunnel's own container only, and at the address where
+# the nightly job asks whether the tunnel is connected.
+page = re.search(r"--metrics (\S+) run$", cmd.group(1).strip()) if cmd else None
+check(page and page.group(1).startswith("127.0.0.1:")
+      and all("cloudflared tunnel --metrics %s ready\n" % page.group(1) in read(*f)
+              for f in (("update.sh",), ("deploy", "bin", "webswr-update.sh"))),
+      "tunnel: its status page is private, and is the one the nightly job asks")
 
 print("\n== base image ==")
 # A short name ("nginx/...") is looked up through the host's registry settings,
@@ -148,6 +175,18 @@ check(bases and all(re.match(r"[a-z0-9-]+(\.[a-z0-9-]+)+/", b) for b in bases),
       "the Dockerfile names its registry in full (%s)" % ", ".join(bases))
 check(not any("nginxinc/" in b for b in bases),
       "the Dockerfile does not use the retired nginxinc/ address")
+# Nothing has to run while the image is built, so whatever a base image might
+# bring along to run (ONBUILD) gets no network and, where possible, no privileges.
+check(not re.search(r"^\s*RUN\b", read("Dockerfile"), re.M | re.I),
+      "the Dockerfile runs nothing while it builds")
+build_q = quadlet(("deploy", "quadlet", "webswr-website.build"))
+check(re.search(r"^    build:\n(?:      .*\n)*?      network: none\n", site_c, re.M)
+      and val(build_q, "Network") == ["none"]
+      and re.search(r"^podman build [^\n]*--network=none ", read("deploy", "bin", "webswr-update.sh"), re.M),
+      "every build runs without a network")
+check(val(build_q, "PodmanArgs") == ["--cap-drop=ALL"]
+      and re.search(r"^podman build [^\n]*--cap-drop=ALL ", read("deploy", "bin", "webswr-update.sh"), re.M),
+      "podman builds without capabilities, in the nightly job and at start-up")
 
 print("\n== network topology ==")
 back_q = quadlet(("deploy", "quadlet", "webswr-backend.network"))
@@ -180,15 +219,37 @@ for label, needle in (
     check(re.search(needle, d_sh) and re.search(needle, p_sh),
           "both scripts: %s" % label)
 
-# Ordering invariants -- the failsafes that make a broken deploy survivable.
-for label, sh in (("docker", d_sh), ("podman", p_sh)):
-    check(sh.index("fetch_data.py") < sh.index("fetch_cape.py"),
-          "%s: fetch_data runs before fetch_cape (CAPE aligns to its year axis)" % label)
-    prune = sh.rindex("prune -f -a")
-    check(prune > sh.rindex("build --pull"),
-          "%s: prune runs after the rebuild, never before" % label)
-    start = sh.rindex("up -d") if "up -d" in sh else sh.rindex('restart "$TUNNEL_UNIT"')
-    check(prune > start, "%s: prune runs after the containers are up" % label)
+# Ordering invariants -- the failsafes that make a broken deploy survivable. Every
+# step is matched at the start of a line and must be there exactly once, so
+# neither a comment nor a second copy can satisfy (or hide) one.
+#   - fetch_data before fetch_cape: CAPE aligns to its year axis;
+#   - podman notes its last-good images before the pull and build take their names;
+#   - the site has to work before the tunnel is touched;
+#   - the base image's age is read after the build has fetched it and before the
+#     prune can delete it (tests/base_image_age_test.sh runs that check);
+#   - nothing is pruned until both containers have proved themselves;
+#   - the age is reported beside the OK line, where it can't scroll away.
+ORDER = {
+    "docker": (d_sh, [
+        "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_data.py",
+        "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_cape.py",
+        "SITE_GOOD=", "docker compose pull\n", "docker compose build --pull\n",
+        "put_live docker website ", "put_live docker cloudflare_tunnel ",
+        "BASE_REPORT=\"$(base_image_report docker ", "docker system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
+    "podman": (p_sh, [
+        "python3 fetch_data.py", "python3 fetch_cape.py",
+        "podman image exists \"$SITE_GOOD\" || podman tag \"$IMAGE_TAG\" ",
+        "podman pull ", "podman build --pull ", "systemctl --user daemon-reload\n",
+        "put_live podman \"$SITE_UNIT\" ", "put_live podman \"$TUNNEL_UNIT\" ",
+        "BASE_REPORT=\"$(base_image_report podman ", "podman system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
+}
+for label, (sh, steps) in ORDER.items():
+    at = [sh.find("\n" + step) if sh.count("\n" + step) == 1 else -1 for step in steps]
+    wrong = [step.strip() for step, where in zip(steps, at) if where < 0]
+    check(not wrong and at == sorted(at), "%s: fetch, build, site live, tunnel live, prune, report -- each once, in that order%s"
+          % (label, " (missing or repeated: %s)" % wrong if wrong else ""))
+    check(sh.rindex("with a WARNING (line above) ===") > at[-1],
+          "%s: a warning is repeated in the closing line" % label)
 
 # The signed-commit gate is ONE piece of code kept in two files: the copies
 # must match byte for byte (tests/signed_deploy_test.sh runs that text against
@@ -209,25 +270,48 @@ for label, sh in (("docker", d_sh), ("podman", p_sh)):
           and sh.index('check_signers "$SIGNERS"') < calls[0] < sh.index("rm -rf css"),
           "%s: trust list checked, then the checkout verified, before the webroot is touched" % label)
 
-# The base-image age check is shared code too (tests/base_image_age_test.sh runs
-# it). It has to read the image's date after the build has fetched it and before
-# the prune can delete it, and the run must not end without reporting it.
-def age_check(sh):
-    m = re.search(r"^# >>> base-image age check.*?^# <<< base-image age check[^\n]*\n", sh, re.M | re.S)
+# Two more pieces of shared code: the base-image age check, and the part that puts
+# an image live and goes back if it doesn't work. (base_image_age_test.sh runs the
+# first by itself, update_run_test.sh runs both as part of whole runs.)
+def shared(sh, name):
+    m = re.search(r"^# >>> %s.*?^# <<< %s[^\n]*\n" % (name, name), sh, re.M | re.S)
     return m.group(0) if m else ""
 
 
-check(age_check(d_sh) and age_check(d_sh) == age_check(p_sh),
-      "both scripts carry the base-image age check, byte-identical")
-for label, sh, build, prune_cmd in (
-    ("docker", d_sh, "docker compose build --pull", "docker system prune -f -a"),
-    ("podman", p_sh, "podman build --pull", "podman system prune -f -a"),
-):
-    steps = [sh.rfind(s) for s in (
-        "\n" + build, '\nBASE_REPORT="$(base_image_report %s ' % label, "\n" + prune_cmd,
-        '\necho "$BASE_REPORT"\n', "with a WARNING (line above) ===")]
-    check(-1 not in steps and steps == sorted(steps),
-          "%s: build, read the base image's age, prune, then report it beside the OK line" % label)
+for name in ("base-image age check", "going live"):
+    check(shared(d_sh, name) and shared(d_sh, name) == shared(p_sh, name),
+          "both scripts carry the \"%s\" block, byte-identical" % name)
+
+# Podman's containers read their filters from here. They have to be in place
+# before a unit that names them, or a restart in between would fail.
+inst = read("deploy", "install.sh")
+copy = inst.find('  install -m 0644 "$SCRIPT_DIR/seccomp/$f.json" "$CONF_DIR/seccomp-$f.json"\n')
+check(0 < inst.find('CONF_DIR="${HOME}/.config/webswr"\n') < copy < inst.find('  render 0644 "$f" "$QUADLET_DIR"'),
+      "install.sh puts the filters in ~/.config/webswr, before the units that need them")
+
+# On the docker side the filters are read from the webroot, which was just handed
+# to the site container's user as a whole: root has to take these files back.
+handed, back = d_sh.find('\nchown -R "$APP_UID:$APP_UID" ./*'), re.search(r"^chown -R root:root [^#\n]*\bdeploy\b", d_sh, re.M)
+check(back and 0 < handed < back.start() < d_sh.index("\nput_live docker website "),
+      "docker: only root can write to the filters in the webroot")
+
+# try.sh starts a second copy of each container by hand to try the filters. That
+# proves something only if the copies are set up like the real ones.
+trial = read("deploy", "seccomp", "try.sh").replace("\\\n", " ").replace("\n", " \n")
+for label, qpairs, kind in (("website", site_q, "nginx"), ("tunnel", tun_q, "tunnel")):
+    run = re.search(r'^copy --name [^\n]*seccomp=\$HERE/%s\.json[^\n]*' % kind, trial, re.M)
+    run = run.group(0) if run else ""
+    want = ["--user %s:%s " % (val(qpairs, "User")[0], val(qpairs, "Group")[0])]
+    want += ["--network %s " % n.replace(".network", "") for n in val(qpairs, "Network")]
+    want += ["--tmpfs %s " % t for t in val(qpairs, "Tmpfs")]
+    want += ["--secret %s " % s for s in val(qpairs, "Secret")]
+    want += [a + " " for a in val(qpairs, "PodmanArgs")[0].split()]
+    want += [" %s " % c for c in val(qpairs, "Exec")]
+    gone = [w.strip() for w in want if w not in run]
+    check(run and not gone and run.count("--tmpfs") == len(val(qpairs, "Tmpfs")) and '"${SAFE[@]}"' in run,
+          "%s: try.sh starts its copy like the real one%s" % (label, " (missing: %s)" % gone if gone else ""))
+check("\nSAFE=(--read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges) \n" in trial,
+      "try.sh's copies are as restricted as the real containers")
 
 # The webroot is rebuilt from the same list, and the same fetch outputs return.
 d_rm = re.search(r"rm -rf (css [^\n]+)", d_sh).group(1)

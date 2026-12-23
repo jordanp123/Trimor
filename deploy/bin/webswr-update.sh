@@ -15,10 +15,11 @@
 # before touching the webroot (only commits signed by a key in
 # ~/.config/webswr/allowed_signers deploy -- see the signed-commit gate below),
 # build the new image before pruning anything -- any failure aborts (set -e) and
-# the running containers keep serving last-known-good. If the new image starts
-# but the container fails to come up, the previous image is restored. The braces
-# make bash parse the whole file before executing any of it, so the cp below
-# replacing this script mid-run can't corrupt this run.
+# the running containers keep serving last-known-good. Each container then has to
+# prove that it works on its new image; if it can't, the last image that did is
+# put back (see "going live" below). The braces make bash parse the whole file
+# before executing any of it, so the cp below replacing this script mid-run can't
+# corrupt this run.
 #
 # Differences from the Docker variant, all consequences of being rootless:
 #   * no setpriv privilege drop and no chowns -- the whole script already runs
@@ -35,8 +36,10 @@ set -eEu
 SITE_UNIT="webswr-website.service"
 TUNNEL_UNIT="webswr-cloudflared.service"
 IMAGE_TAG="localhost/webswr-website:latest"
-ROLLBACK_TAG="localhost/webswr-website:previous"
 TUNNEL_IMAGE="docker.io/cloudflare/cloudflared:latest"
+# The last image of each that was seen to work.
+SITE_GOOD="localhost/webswr-website:last-good"
+TUNNEL_GOOD="localhost/webswr-cloudflared:last-good"
 # Podman secret holding the Cloudflare tunnel token (see the cloudflared unit).
 SECRET_NAME="webswr-tunnel-token"
 
@@ -279,6 +282,93 @@ print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
 }
 # <<< base-image age check ----------------------------------------------------
 
+# >>> going live --------------------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the two
+# blocks above: deploy_parity.py compares the two copies, and update_run_test.sh
+# runs both scripts start to finish through every failure handled here.
+#
+# Why: a new image can start and still not work. It may crash a second later,
+# never reach Cloudflare, or need a system call that the filters in
+# deploy/seccomp/ refuse. So each container has to prove itself on its new image.
+# If it can't, the last image that worked is put back and the run fails.
+#
+# "Part" below means one of the two containers, by the name systemd or compose
+# knows it under. The script itself supplies start_part, part_id (prints the ID of
+# its running container) and show_part (prints its latest messages).
+NOT_CHECKED=""
+
+# site_answers ENGINE CONTAINER -- fetch the site from a throwaway container on
+# the same internal network. It can't be done from inside nginx's own container,
+# whose filter refuses outgoing connections.
+site_answers() {
+  local net image
+  net="$("$1" inspect -f '{{range $name, $at := .NetworkSettings.Networks}}{{$name}} {{$at.IPAddress}}{{end}}' "$2" || true)"
+  image="$("$1" inspect -f '{{.Image}}' "$2" || true)"
+  case "$net" in ?*" "?*) ;; *) echo "its network address is unknown"; return 125 ;; esac
+  "$1" run --rm --network "${net% *}" --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint wget "$image" \
+    -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
+}
+
+# tunnel_connected ENGINE CONTAINER -- cloudflared's own health check: succeeds
+# once it has a connection to Cloudflare.
+tunnel_connected() {
+  "$1" exec "$2" cloudflared tunnel --metrics 127.0.0.1:20241 ready
+}
+
+# run_of ENGINE PART -- the state, ID and starting time of its container. One that
+# died and was started again gives a different answer; no container gives none.
+run_of() {
+  local id
+  id="$(part_id "$2" 2>/dev/null || true)"
+  [ -n "$id" ] || return 0
+  "$1" inspect -f '{{.State.Status}} {{.Id}} {{.State.StartedAt}}' "$id" 2>/dev/null || true
+}
+
+# works ENGINE PART PROBE -- look at PART every 5 seconds. True once it has been
+# up for 15 and PROBE succeeds; false as soon as it isn't running or has been
+# restarted, or if PROBE still fails after a minute.
+works() {
+  local run="" now try said="" rc=0
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    sleep 5
+    now="$(run_of "$1" "$2")"
+    case "$now" in "running "*) ;; *) echo "!! $2 is not running" >&2; return 1 ;; esac
+    [ "${run:=$now}" = "$now" ] || { echo "!! $2 keeps restarting" >&2; return 1; }
+    [ "$try" -ge 3 ] || continue
+    rc=0
+    said="$("$3" "$1" "$(part_id "$2")" 2>&1 || exit $?)" || rc=$?
+    [ "$rc" -ne 0 ] || { echo "$2: running and working"; return 0; }
+  done
+  case "$rc" in
+    125|126|127) # The engine couldn't run PROBE, which says nothing about PART.
+      # Carry on, but say so here and again beside the OK line.
+      echo "$2: running, but NOT checked"
+      NOT_CHECKED="${NOT_CHECKED}WARNING: $2 is running, but whether it works could not be checked ($said)
+"
+      return 0 ;;
+  esac
+  echo "!! $2 is running but does not work: $said" >&2
+  return 1
+}
+
+# put_live ENGINE PART IMAGE LAST_GOOD PROBE -- start PART on IMAGE. If it doesn't
+# work there, give the name IMAGE back to LAST_GOOD, start that, and return an error.
+put_live() {
+  if start_part "$2" && works "$1" "$2" "$5"; then return 0; fi
+  echo "!! $2 does not work on its new image. Its latest messages:" >&2
+  show_part "$2" >&2 || true
+  if [ -z "$4" ] || ! "$1" tag "$4" "$3"; then
+    echo "FATAL: $2 does not work, and there is no earlier image to go back to" >&2
+  elif start_part "$2" && works "$1" "$2" "$5"; then
+    echo "FATAL: $2 is running again on the last image that worked; the new one does not work" >&2
+  else
+    echo "FATAL: $2 does not work on the earlier image either, so the image is not the cause -- look at its settings, its filter and the network" >&2
+  fi
+  return 1
+}
+# <<< going live --------------------------------------------------------------
+
 # The trust list sits with this account's other config, outside the webroot.
 SIGNERS="$HOME/.config/webswr/allowed_signers"
 check_signers "$SIGNERS"
@@ -313,7 +403,8 @@ python3 fetch_cape.py --refresh
 cd "$BASE"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
   if [ -h "$FETCHDIR/$f" ] || [ ! -f "$FETCHDIR/$f" ]; then
-    echo "FATAL: fetch output $f is missing or not a regular file" >&2; exit 1
+    echo "FATAL: fetch output $f is missing or not a regular file" >&2
+    false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
   cp "$FETCHDIR/$f" "$BASE/$f"
 done
@@ -323,31 +414,40 @@ done
 # doesn't trip set -e).
 if [ -f "$BASE/.env" ]; then chmod 600 "$BASE/.env"; fi
 
+# What "going live" above needs to know about systemd. A container that crashed a
+# few times in a row has used up its allowed restarts, so clear that count first:
+# otherwise systemd would refuse to start the good image as well.
+start_part() {
+  systemctl --user reset-failed "$1" 2>/dev/null || true
+  systemctl --user restart "$1"
+}
+part_id() { podman ps -q --no-trunc --filter "label=PODMAN_SYSTEMD_UNIT=$1"; }
+show_part() { systemctl --user --no-pager --lines=20 status "$1"; }
+
+# The two last-good names move only after a new image has passed, so even a failed
+# night followed by a reboot (which builds the site afresh) can't leave them on a
+# bad one. Until the first such run there is no last-good image, and the one in
+# use now takes its place. (A fresh install has neither yet.)
+podman image exists "$SITE_GOOD" || podman tag "$IMAGE_TAG" "$SITE_GOOD" 2>/dev/null || true
+podman image exists "$TUNNEL_GOOD" || podman tag "$TUNNEL_IMAGE" "$TUNNEL_GOOD" 2>/dev/null || true
+
 # Refresh images and rebuild on the freshly-pulled base while the old
 # containers keep serving; a failed pull/build aborts here (set -e) with the
 # running site untouched. --pull keeps the nginx base patched (without it the
-# cached base would never update again: no CVE fixes). daemon-reload picks up
-# any quadlet edits that arrived with this morning's verified update.
+# cached base would never update again: no CVE fixes). The other two flags say
+# what a build may do: nothing beyond copying files in (see webswr-website.build).
+# daemon-reload picks up any unit that install.sh or an editor changed.
 podman pull "$TUNNEL_IMAGE"
-# Keep the currently-deployed image so a bad build can be rolled back. (Ignore
-# failure: on the very first run there is nothing to tag yet.)
-podman tag "$IMAGE_TAG" "$ROLLBACK_TAG" 2>/dev/null || true
-podman build --pull --build-arg SUBPATH="$SUBPATH" -t "$IMAGE_TAG" "$BASE"
+podman build --pull --network=none --cap-drop=ALL --build-arg SUBPATH="$SUBPATH" -t "$IMAGE_TAG" "$BASE"
 systemctl --user daemon-reload
 
-# If the new image builds but the container won't come up, put the previous
-# image back rather than leaving the site down until someone notices.
-if ! systemctl --user restart "$SITE_UNIT"; then
-  echo "!! $SITE_UNIT failed to start on the new image" >&2
-  if podman image exists "$ROLLBACK_TAG"; then
-    echo "!! rolling back to the previous image" >&2
-    podman tag "$ROLLBACK_TAG" "$IMAGE_TAG"
-    systemctl --user restart "$SITE_UNIT" || true
-  fi
-  systemctl --user --no-pager --lines=20 status "$SITE_UNIT" >&2 || true
-  exit 1
-fi
-systemctl --user restart "$TUNNEL_UNIT"
+# The site first. If it had to go back to its last good image, the run ends here
+# and the tunnel is left alone.
+put_live podman "$SITE_UNIT" "$IMAGE_TAG" "$SITE_GOOD" site_answers
+podman tag "$IMAGE_TAG" "$SITE_GOOD"
+TUNNEL_OK=yes
+put_live podman "$TUNNEL_UNIT" "$TUNNEL_IMAGE" "$TUNNEL_GOOD" tunnel_connected || TUNNEL_OK=no
+if [ "$TUNNEL_OK" = yes ]; then podman tag "$TUNNEL_IMAGE" "$TUNNEL_GOOD"; fi
 
 # Forensic record: what exactly is deployed right now (git commit + image ids).
 # With the start/OK banners this makes the log a verifiable timeline of every
@@ -355,6 +455,10 @@ systemctl --user restart "$TUNNEL_UNIT"
 echo "deployed commit: $(git -C "$CHECKOUT" rev-parse HEAD)"
 podman images --format '{{.Repository}}:{{.Tag}} {{.ID}}' \
   --filter "reference=$IMAGE_TAG" --filter "reference=$TUNNEL_IMAGE"
+if [ "$TUNNEL_OK" = no ]; then
+  echo "the site itself is up to date; only the tunnel is not (see FATAL above)" >&2
+  false   # not `exit 1`: a failing command also logs the ABORTED line
+fi
 # How old is the nginx underneath? Read it before the prune can delete the base
 # image; it is logged last, beside the OK line, where it can't scroll away.
 BASE_REPORT="$(base_image_report podman "$(base_image "$BASE/Dockerfile")")"
@@ -365,7 +469,8 @@ BASE_REPORT="$(base_image_report podman "$(base_image "$BASE/Dockerfile")")"
 podman system prune -f -a
 
 echo "$BASE_REPORT"
-case "$BASE_REPORT" in
+printf '%s' "$NOT_CHECKED"
+case "$NOT_CHECKED$BASE_REPORT" in
   WARNING*) echo "=== OK $(date -u +%FT%TZ), with a WARNING (line above) ===" ;;
   *)        echo "=== OK $(date -u +%FT%TZ) ===" ;;
 esac

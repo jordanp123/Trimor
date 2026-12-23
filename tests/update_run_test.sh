@@ -1,0 +1,361 @@
+#!/bin/bash
+# The nightly run, start to finish: both update scripts, as they are, in a
+# throwaway home, with stand-ins for podman, docker, systemctl and the clock.
+#
+# What it proves: a new image that doesn't start, dies, keeps restarting, doesn't
+# answer or never reaches Cloudflare is replaced by the last one that worked; the
+# log then ends in ABORTED, never in OK; and nothing is thrown away before the
+# containers have proved themselves. The podman script is put in place by the real
+# install.sh, so this also checks that every unit finds its filter file.
+#
+# What it can't prove: that the real podman and docker behave like the stand-ins.
+# Those refuse any command they don't know, so a new one has to be added here.
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+for tool in git ssh-keygen python3; do
+  command -v "$tool" >/dev/null || { echo "  FAIL: $tool is not installed"; exit 1; }
+done
+T=$(mktemp -d "${TMPDIR:-/tmp}/webswr-run.XXXXXX") && T=$(cd "$T" && pwd -P) || exit 1
+trap 'rm -rf "$T"' EXIT
+export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+unset SSH_AUTH_SOCK WEBSWR_BASE XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+: > "$GIT_CONFIG_GLOBAL"
+mkdir -p "$T/bin" "$T/up/tools" "$T/up/js" "$T/up/data" "$T/up/css" "$T/up/tests"
+
+# ---- stand-ins ----------------------------------------------------------------
+# $W is one scenario's world:
+#   clock          seconds, moved on only by `sleep`
+#   names/NAME     which image a name points at
+#   images/ID      how that image behaves: ok, late (works after 30 s), nostart,
+#                  dies (after 7 s), loops (restarts every 4 s), mute (runs but
+#                  doesn't work), blind (the check can't be run)
+#   parts/PART     "CONTAINER IMAGE STARTED" of what is running
+#   crashed/PART   systemd won't start it again until reset-failed
+#   calls, odd     every command; every command no stand-in knows
+cat > "$T/bin/lib" <<'SH'
+# Built-ins wherever possible: these run a few thousand times.
+me=${0##*/}
+echo "$me $*" >> "$W/calls"
+odd() { echo "$me $*" >> "$W/odd"; echo "stand-in: unknown command: $me $*" >&2; exit 99; }
+file() { # NAME -> sets f, the file that stands for it
+  case "$1" in *:*) f=$1 ;; *) f=$1:latest ;; esac
+  while case "$f" in */*) true ;; *) false ;; esac; do f=${f%%/*}_${f#*/}; done
+}
+image() { # NAME-OR-ID -> sets id; fails if there is no such image
+  if [ -f "$W/images/$1" ]; then id=$1; else file "$1"; [ -f "$W/names/$f" ] && read -r id < "$W/names/$f"; fi
+}
+point() { file "$1"; echo "$2" > "$W/names/$f"; }
+start() { # PART NAME
+  image "$2" || { echo "Error: $2: image not known" >&2; return 125; }
+  rm -f "$W/parts/$1"
+  read -r behaves < "$W/images/$id"
+  if [ "$behaves" = nostart ]; then : > "$W/crashed/$1"; echo "$1 failed to start" >&2; return 1; fi
+  read -r now < "$W/clock"
+  echo "c$now-$id $id $now" > "$W/parts/$1"
+}
+look() { # PART -> sets cid, id, since, age, behaves; fails if it isn't running (any more)
+  [ -f "$W/parts/$1" ] || return 1
+  read -r cid id since < "$W/parts/$1"; read -r now < "$W/clock"; read -r behaves < "$W/images/$id"
+  age=$(( now - since ))
+  case "$behaves" in
+    dies) [ "$age" -lt 7 ] || { rm -f "$W/parts/$1"; : > "$W/crashed/$1"; return 1; } ;;
+    loops) since=$(( since + age / 4 * 4 )); [ "$me" = docker ] || cid="c$since-$id" ;;
+  esac
+}
+find_part() { # CONTAINER -> sets part, and what look sets
+  for part in "$W"/parts/*; do part=${part##*/}; look "$part" && [ "$cid" = "$1" ] && return 0; done
+  return 1
+}
+inspect() { # FORMAT CONTAINER
+  find_part "$2" || { echo "Error: no such object: $2" >&2; exit 125; }
+  case "$1" in
+    '{{.State.Status}} {{.Id}} {{.State.StartedAt}}') echo "running $cid 2026-01-01T00:00:$since" ;;
+    '{{.Image}}') echo "$id" ;;
+    '{{range $name, $at := .NetworkSettings.Networks}}{{$name}} {{$at.IPAddress}}{{end}}') echo "webswr-backend 10.89.0.5" ;;
+    *) odd "inspect -f $1" ;;
+  esac
+}
+answer() { # what the check finds out about the part that was looked at last
+  case "$behaves" in
+    blind) echo "executable file not found in \$PATH"; exit 127 ;;
+    mute) echo "no answer"; exit 1 ;;
+    late) [ "$age" -ge 30 ] || { echo "not yet"; exit 1; } ;;
+  esac
+}
+probe_site() { # PART, then the arguments of `run`
+  look "$1" || { echo "container is not running"; exit 1; }
+  shift
+  [ "$*" = "--rm --network webswr-backend --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint wget $id -q -T 5 -O /dev/null http://10.89.0.5:8080/webswr/" ] || odd "run $*"
+  answer
+}
+probe_tunnel() { # PART, then the arguments of `exec`
+  look "$1" || { echo "container is not running"; exit 1; }
+  shift
+  [ "$*" = "$cid cloudflared tunnel --metrics 127.0.0.1:20241 ready" ] || odd "exec $*"
+  answer
+}
+base=docker.io/nginx/nginx-unprivileged:alpine-slim
+base_built() { # `image inspect`, asked by the age check
+  if [ "$1" = "$base" ] && [ -f "$W/base" ]; then echo "[{\"Created\": \"$(date -u +%Y-%m-%dT%H:%M:%S).5Z\"}]"
+  else echo '[]'; echo "image not known" >&2; exit 125; fi
+}
+prune() { # what no container uses goes; docker also strips an image in use down to one name
+  rm -f "$W/base"; used=" "
+  for p in "$W"/parts/*; do look "${p##*/}" && used="$used$id "; done
+  for i in "$W"/images/*; do i=${i##*/}
+    n=$(grep -lx "$i" "$W"/names/* 2>/dev/null)
+    case "$used" in
+      *" $i "*) [ "$me" = docker ] && n=$(echo "$n" | sed '$d') || n= ;;
+      *) rm -f "$W/images/$i" ;;
+    esac
+    [ -z "$n" ] || rm -f $n
+  done
+}
+SH
+cat > "$T/bin/podman" <<'SH'
+#!/bin/sh
+. "${0%/*}/lib"
+site=localhost/webswr-website:latest tunnel=docker.io/cloudflare/cloudflared:latest
+case "$*" in
+  --version) echo "podman version 5.0.0" ;;
+  "secret inspect webswr-tunnel-token") ;;
+  "image exists "*) image "$3" ;;
+  "image inspect "*) base_built "$3" ;;
+  "tag "*) image "$2" || { echo "Error: $2: image not known" >&2; exit 125; }; point "$3" "$id" ;;
+  "pull $tunnel") point "$tunnel" tunnel-new; echo tunnel-new ;;
+  "build --pull --network=none --cap-drop=ALL --build-arg SUBPATH=webswr -t $site $HOME/webswr")
+    [ ! -f "$W/build-fails" ] || { echo "Error: building" >&2; exit 1; }
+    : > "$W/base"; point "$site" site-new ;;
+  "ps -q --no-trunc --filter label=PODMAN_SYSTEMD_UNIT="*) look "${5#label=PODMAN_SYSTEMD_UNIT=}" && echo "$cid"; exit 0 ;;
+  "inspect -f "*) inspect "$3" "$4" ;;
+  "run "*) shift; probe_site webswr-website.service "$@" ;;
+  "exec "*) shift; probe_tunnel webswr-cloudflared.service "$@" ;;
+  "images --format "*) grep . "$W"/names/* | sed 's/.*names.//' ;;
+  "system prune -f -a") prune ;;
+  *) odd "$@" ;;
+esac
+SH
+cat > "$T/bin/systemctl" <<'SH'
+#!/bin/sh
+. "${0%/*}/lib"
+case "$*" in
+  "--user show-environment"|"--user daemon-reload") ;;
+  "--user reset-failed "*) shift 2; for u in "$@"; do rm -f "$W/crashed/$u"; done ;;
+  "--user restart webswr-website.service"|"--user restart webswr-cloudflared.service")
+    look "$3" || :   # let it crash first, if its time has come
+    [ ! -f "$W/crashed/$3" ] || { echo "$3: Start request repeated too quickly." >&2; exit 1; }
+    case "$3" in *website*) start "$3" localhost/webswr-website:latest ;; *) start "$3" docker.io/cloudflare/cloudflared:latest ;; esac ;;
+  "--user --no-pager --lines=20 status "*) echo "(latest messages of $5)"; exit 3 ;;
+  *) odd "$@" ;;
+esac
+SH
+cat > "$T/bin/docker" <<'SH'
+#!/bin/sh
+. "${0%/*}/lib"
+name() { case "$1" in website) echo webswr-website ;; cloudflare_tunnel) echo cloudflare/cloudflared ;; *) odd "service $1" ;; esac; }
+case "$*" in
+  "ps --format {{.Names}}") ;;
+  "compose config --images "*) name "$4" ;;
+  "compose pull") point cloudflare/cloudflared tunnel-new ;;
+  "compose build --pull") [ ! -f "$W/build-fails" ] || { echo "failed to solve" >&2; exit 1; }; point webswr-website site-new ;;
+  "compose up -d --force-recreate "*) start "$5" "$(name "$5")" ;;
+  "compose ps -q "*) look "$4" && echo "$cid"; exit 0 ;;
+  "compose logs --no-color --tail 20 "*) echo "(latest messages of $6)" ;;
+  "compose images") grep . "$W"/names/* | sed 's/.*names.//' ;;
+  "inspect -f {{.Image}} WebSWR") look website && echo "$id" || { echo "no such object" >&2; exit 1; } ;;
+  "inspect -f {{.Image}} cloudflared-tunnel-WebSWR") look cloudflare_tunnel && echo "$id" || { echo "no such object" >&2; exit 1; } ;;
+  "inspect -f "*) inspect "$3" "$4" ;;
+  "tag "*) image "$2" || { echo "No such image: $2" >&2; exit 1; }; point "$3" "$id" ;;
+  "run "*) shift; probe_site website "$@" ;;
+  "exec "*) shift; probe_tunnel cloudflare_tunnel "$@" ;;
+  "pull --quiet $base") : > "$W/base"; echo "$base" ;;
+  "image inspect "*) base_built "$3" ;;
+  "system prune -f -a") prune ;;
+  *) odd "$@" ;;
+esac
+SH
+printf '#!/bin/sh\nread -r now < "$W/clock"; echo $(( now + $1 )) > "$W/clock"\n' > "$T/bin/sleep"
+printf '#!/bin/sh\nwhile case "$1" in --*) true;; *) false;; esac; do shift; done\nexec "$@"\n' > "$T/bin/setpriv"
+for c in chown pkill; do printf '#!/bin/sh\necho "%s $*" >> "$W/calls"\n' "$c" > "$T/bin/$c"; done
+chmod +x "$T"/bin/*
+
+# ---- one signed checkout of this repo, with stand-ins for the data fetchers ----
+cp -R "$ROOT/deploy" "$ROOT/update.sh" "$ROOT/docker-compose.yaml" "$ROOT/Dockerfile" \
+  "$ROOT/.dockerignore" "$ROOT/nginx.conf" "$ROOT/index.html" "$T/up/"
+cat > "$T/up/tools/fetch_data.py" <<'PY'
+import os, pathlib
+root = pathlib.Path(__file__).resolve().parents[1]
+(root / "data" / "market-data.json").write_text("{}")
+if not os.path.exists(os.environ["W"] + "/fetch-empty"):
+    (root / "js" / "market-data.js").write_text("fresh")
+PY
+cat > "$T/up/tools/fetch_cape.py" <<'PY'
+import pathlib
+(pathlib.Path(__file__).resolve().parents[1] / "js" / "cape-data.js").write_text("fresh")
+PY
+touch "$T/up/js/a.js" "$T/up/css/a.css" "$T/up/data/a" "$T/up/tests/a"
+ssh-keygen -q -t ed25519 -N '' -C t -f "$T/key"
+git init -q "$T/up" && git -C "$T/up" symbolic-ref HEAD refs/heads/main && git -C "$T/up" add -A &&
+  git -C "$T/up" -c gpg.format=ssh -c user.signingkey="$T/key" commit -q -S -m "test commit" ||
+  { echo "  FAIL: could not make the test checkout"; exit 1; }
+
+H="$T/home"
+mkdir -p "$H/webswr" "$H/.config/webswr"
+chmod 700 "$H/.config/webswr"
+printf 'webswr-signer namespaces="git" %s\n' "$(cat "$T/key.pub")" > "$H/.config/webswr/allowed_signers"
+chmod 644 "$H/.config/webswr/allowed_signers"
+git clone -q "$T/up" "$H/webswr/Trimor"
+sed "s|^REPO_URL=.*|REPO_URL=$T/up|" "$ROOT/config.webswr.example" > "$H/webswr/config.webswr"
+echo TUNNEL_TOKEN=not-a-real-token > "$H/webswr/.env"
+
+fails=0
+ok()  { echo "  ok: $1"; }
+bad() { echo "  FAIL: $1"; fails=$((fails + 1)); }
+
+echo "  -- install.sh"
+world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
+world "$T/install"
+if W="$T/install" HOME="$H" PATH="$T/bin:$PATH" bash "$H/webswr/Trimor/deploy/install.sh" --yes > "$T/install/out" 2>&1; then
+  ok "installs without errors"
+else bad "install.sh failed: $(tail -3 "$T/install/out")"; fi
+for pair in "website nginx" "cloudflared tunnel"; do
+  unit="$H/.config/containers/systemd/webswr-${pair% *}.container"
+  path=$(sed -n 's/^SeccompProfile=//p' "$unit" | sed "s|%h|$H|")
+  if [ -n "$path" ] && cmp -s "$path" "$ROOT/deploy/seccomp/${pair#* }.json"; then
+    ok "webswr-${pair% *}.container finds its filter where install.sh put it"
+  else bad "webswr-${pair% *}.container: no filter, or the wrong one, at '$path'"; fi
+done
+[ ! -s "$T/install/odd" ] || bad "install.sh ran a command the stand-ins don't know: $(cat "$T/install/odd")"
+
+# ---- scenarios ------------------------------------------------------------------
+# scenario NUMBER ENGINE "LABEL" SITE-NEW SITE-OLD TUNNEL-NEW TUNNEL-OLD \
+#   END SITE-RUNS TUNNEL-RUNS [TEXT IN THE LOG]
+# "-" as an old image: there is none yet. END: ok, warning or aborted.
+scenario() {
+  local n="$1" engine="$2" label="$3" end="$8" site="$9" tunnel="${10}" text="${11:-}"
+  local W="$T/w$n-$engine" HOME="$T/h$n-$engine" p1 p2 n1 n2 script log rc last got want problem=""
+  export W HOME
+  world "$W"
+  cp -Rp "$H" "$HOME"
+  echo "$4" > "$W/images/site-new"; echo "$6" > "$W/images/tunnel-new"
+  if [ "$engine" = podman ]; then
+    p1=webswr-website.service p2=webswr-cloudflared.service script="$HOME/.local/bin/webswr-update.sh"
+    n1=localhost_webswr-website:latest n2=docker.io_cloudflare_cloudflared:latest
+  else
+    p1=website p2=cloudflare_tunnel script="$HOME/webswr/Trimor/update.sh"
+    n1=webswr-website:latest n2=cloudflare_cloudflared:latest
+  fi
+  if [ "$5" != - ]; then echo "$5" > "$W/images/site-old"; echo site-old > "$W/names/$n1"; echo "c0-site-old site-old 0" > "$W/parts/$p1"; fi
+  if [ "$7" != - ]; then echo "$7" > "$W/images/tunnel-old"; echo tunnel-old > "$W/names/$n2"; echo "c0-tunnel-old tunnel-old 0" > "$W/parts/$p2"; fi
+  case "$label" in
+    *"build fails"*) : > "$W/build-fails" ;;
+    *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
+    *"after a reboot"*) # the start-up build has already replaced the good image by a bad one
+      echo mute > "$W/images/site-boot"; echo site-boot > "$W/names/$n1"; echo "c0-site-boot site-boot 0" > "$W/parts/$p1"
+      echo site-old > "$W/names/localhost_webswr-website:last-good" ;;
+  esac
+  echo 1000 > "$W/clock"   # what is running now has been for a while
+
+  PATH="$T/bin:$PATH" /bin/bash "$script" > "$W/out" 2>&1; rc=$?
+  log="$HOME/webswr/update.log"
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # the log is written by a separate `tee`
+    last=$(tail -1 "$log" 2>/dev/null); case "$last" in "=== OK"*|"=== ABORTED"*) break ;; esac; sleep 0.1
+  done
+  case "$last" in
+    "=== OK "*"with a WARNING"*) got=warning ;; "=== OK "*) got=ok ;; "=== ABORTED"*) got=aborted ;; *) got="nothing ($last)" ;;
+  esac
+  runs() { me=$engine; [ -f "$W/parts/$1" ] && { read -r _ id _ < "$W/parts/$1"; echo "$id"; } || echo none; }
+
+  [ "$got" = "$end" ] || problem="$problem; the log ends with $got, not $end"
+  if [ "$end" = aborted ]; then [ "$rc" -ne 0 ] || problem="$problem; exit code 0"; else [ "$rc" -eq 0 ] || problem="$problem; exit code $rc"; fi
+  [ "$(runs "$p1")" = "$site" ] || problem="$problem; the site runs $(runs "$p1"), not $site"
+  [ "$(runs "$p2")" = "$tunnel" ] || problem="$problem; the tunnel runs $(runs "$p2"), not $tunnel"
+  # A name must never be left on an image that was turned down, or lost.
+  if [ "$site" != none ] && [ -f "$W/parts/$p1" ] && [ "$(cat "$W/names/$n1" 2>/dev/null)" != "$site" ]; then
+    case "$label" in *"build fails"*|*"fetch leaves"*) ;; *) problem="$problem; its name points at '$(cat "$W/names/$n1" 2>/dev/null)'" ;; esac
+  fi
+  if [ "$end" = aborted ]; then
+    ! grep -q prune "$W/calls" || problem="$problem; pruned after a failure"
+  else
+    grep -q "system prune" "$W/calls" || problem="$problem; never pruned"
+    [ "$(cat "$W/names/$n2" 2>/dev/null)" = "$tunnel" ] || problem="$problem; the tunnel's name is lost"
+  fi
+  if [ "$engine" = podman ]; then
+    # Always what runs in the end -- unless nothing has ever worked, or the run
+    # stopped before it got that far.
+    case "$label" in
+      "the site fails on the very first run"|*"fetch leaves"*) site="" tunnel="" ;;
+      "the tunnel fails on the very first run") tunnel="" ;;
+    esac
+    for got in "webswr-website $site" "webswr-cloudflared $tunnel"; do
+      last=$(cat "$W/names/localhost_${got% *}:last-good" 2>/dev/null)
+      [ "$last" = "${got#* }" ] || problem="$problem; ${got% *}:last-good is '$last', not '${got#* }'"
+    done
+  fi
+  [ -z "$text" ] || grep -q -- "$text" "$log" || problem="$problem; the log doesn't say \"$text\""
+  # The log may only call working what was seen to work.
+  case "$end" in
+    ok) want=2 ;; warning) want=1 ;;
+    *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"fetch leaves"*|"the tunnel's older"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
+  esac
+  got=$(grep -c ": running and working" "$log")
+  [ -z "$want" ] || [ "$got" -eq "$want" ] || problem="$problem; $got parts are called working, not $want"
+  # "=== ABORTED" belongs at the end of the log, not inside another message.
+  [ "$(grep -c "ABORTED" "$log")" -le 1 ] || problem="$problem; ABORTED is logged more than once"
+  [ ! -s "$W/odd" ] || problem="$problem; unknown command: $(head -1 "$W/odd")"
+  if [ -z "$problem" ]; then echo "  ok: $engine: $label"; return 0; fi
+  echo "  FAIL: $engine: $label$problem"
+  sed 's/^/        | /' "$log" | tail -25
+  return 1
+}
+
+run_all() {
+  local n=0 line engine
+  while IFS='|' read -r label sn so tn to end site tunnel text; do
+    [ -n "$label" ] || continue
+    n=$((n + 1))
+    for engine in podman docker; do
+      case "$label$engine" in *"after a reboot"*docker) continue ;; esac
+      ( scenario "$n" "$engine" "$label" "$sn" "$so" "$tn" "$to" "$end" "$site" "$tunnel" "$text" \
+          > "$T/result-$engine-$(printf %02d "$n")" 2>&1 ) &
+      running=$((running + 1))
+      if [ "$running" -ge 6 ]; then wait; running=0; fi
+    done
+  done
+  wait
+}
+running=0
+run_all <<'TABLE'
+both new images work|ok|ok|ok|ok|ok|site-new|tunnel-new|running and working
+both need half a minute|late|ok|late|ok|ok|site-new|tunnel-new|
+very first run|ok|-|ok|-|ok|site-new|tunnel-new|deployed commit
+the site doesn't start|nostart|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
+the site dies after a few seconds|dies|ok|ok|ok|aborted|site-old|tunnel-old|web.* is not running
+the site keeps restarting|loops|ok|ok|ok|aborted|site-old|tunnel-old|web.* keeps restarting
+the site runs but doesn't answer|mute|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: no answer
+the site's older image doesn't answer either|mute|mute|ok|ok|aborted|site-old|tunnel-old|the image is not the cause
+the site fails on the very first run|mute|-|ok|-|aborted|site-new|none|no earlier image to go back to
+the site fails again after a reboot|mute|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
+the tunnel doesn't start|ok|ok|nostart|ok|aborted|site-new|tunnel-old|the site itself is up to date
+the tunnel dies after a few seconds|ok|ok|dies|ok|aborted|site-new|tunnel-old|deployed commit
+the tunnel keeps restarting|ok|ok|loops|ok|aborted|site-new|tunnel-old|cloudflare.* keeps restarting
+the tunnel never reaches Cloudflare|ok|ok|mute|ok|aborted|site-new|tunnel-old|running again on the last image that worked
+the tunnel fails on the very first run|ok|-|mute|-|aborted|site-new|tunnel-new|no earlier image to go back to
+the tunnel's older image doesn't connect either|ok|ok|mute|mute|aborted|site-new|tunnel-old|the image is not the cause
+the site can't be checked|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: web.*could not be checked
+the tunnel can't be checked|ok|ok|blind|ok|warning|site-new|tunnel-new|WARNING: .*cloudflare.*could not be checked
+the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
+the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
+TABLE
+for engine in podman docker; do
+  echo "  -- $([ "$engine" = podman ] && echo deploy/bin/webswr-update.sh || echo update.sh)"
+  for f in "$T"/result-"$engine"-*; do
+    sed "s/^  \(ok\|FAIL\): $engine: /  \1: /" "$f" 2>/dev/null
+    grep -q '^  ok: ' "$f" || fails=$((fails + 1))
+  done
+done
+
+[ "$fails" -eq 0 ] && echo "UPDATE RUNS: all checks passed" || echo "UPDATE RUNS: $fails FAILED"
+[ "$fails" -eq 0 ]

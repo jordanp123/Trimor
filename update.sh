@@ -3,7 +3,9 @@
 # checkout before touching the webroot (only commits signed by a key in
 # /root/.config/webswr/allowed_signers deploy -- see the signed-commit gate
 # below), build the new image before pruning anything -- any failure aborts
-# (set -e) and the running container keeps serving last-known-good.
+# (set -e) and the running container keeps serving last-known-good. Each container
+# then has to prove that it works on its new image; if it can't, the image it ran
+# before is put back (see "going live" below).
 # The braces make bash parse the whole file before executing any of it, so the
 # cp below replacing this script mid-run can't corrupt this run.
 #
@@ -251,6 +253,93 @@ print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
 }
 # <<< base-image age check ----------------------------------------------------
 
+# >>> going live --------------------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the two
+# blocks above: deploy_parity.py compares the two copies, and update_run_test.sh
+# runs both scripts start to finish through every failure handled here.
+#
+# Why: a new image can start and still not work. It may crash a second later,
+# never reach Cloudflare, or need a system call that the filters in
+# deploy/seccomp/ refuse. So each container has to prove itself on its new image.
+# If it can't, the last image that worked is put back and the run fails.
+#
+# "Part" below means one of the two containers, by the name systemd or compose
+# knows it under. The script itself supplies start_part, part_id (prints the ID of
+# its running container) and show_part (prints its latest messages).
+NOT_CHECKED=""
+
+# site_answers ENGINE CONTAINER -- fetch the site from a throwaway container on
+# the same internal network. It can't be done from inside nginx's own container,
+# whose filter refuses outgoing connections.
+site_answers() {
+  local net image
+  net="$("$1" inspect -f '{{range $name, $at := .NetworkSettings.Networks}}{{$name}} {{$at.IPAddress}}{{end}}' "$2" || true)"
+  image="$("$1" inspect -f '{{.Image}}' "$2" || true)"
+  case "$net" in ?*" "?*) ;; *) echo "its network address is unknown"; return 125 ;; esac
+  "$1" run --rm --network "${net% *}" --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint wget "$image" \
+    -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
+}
+
+# tunnel_connected ENGINE CONTAINER -- cloudflared's own health check: succeeds
+# once it has a connection to Cloudflare.
+tunnel_connected() {
+  "$1" exec "$2" cloudflared tunnel --metrics 127.0.0.1:20241 ready
+}
+
+# run_of ENGINE PART -- the state, ID and starting time of its container. One that
+# died and was started again gives a different answer; no container gives none.
+run_of() {
+  local id
+  id="$(part_id "$2" 2>/dev/null || true)"
+  [ -n "$id" ] || return 0
+  "$1" inspect -f '{{.State.Status}} {{.Id}} {{.State.StartedAt}}' "$id" 2>/dev/null || true
+}
+
+# works ENGINE PART PROBE -- look at PART every 5 seconds. True once it has been
+# up for 15 and PROBE succeeds; false as soon as it isn't running or has been
+# restarted, or if PROBE still fails after a minute.
+works() {
+  local run="" now try said="" rc=0
+  for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    sleep 5
+    now="$(run_of "$1" "$2")"
+    case "$now" in "running "*) ;; *) echo "!! $2 is not running" >&2; return 1 ;; esac
+    [ "${run:=$now}" = "$now" ] || { echo "!! $2 keeps restarting" >&2; return 1; }
+    [ "$try" -ge 3 ] || continue
+    rc=0
+    said="$("$3" "$1" "$(part_id "$2")" 2>&1 || exit $?)" || rc=$?
+    [ "$rc" -ne 0 ] || { echo "$2: running and working"; return 0; }
+  done
+  case "$rc" in
+    125|126|127) # The engine couldn't run PROBE, which says nothing about PART.
+      # Carry on, but say so here and again beside the OK line.
+      echo "$2: running, but NOT checked"
+      NOT_CHECKED="${NOT_CHECKED}WARNING: $2 is running, but whether it works could not be checked ($said)
+"
+      return 0 ;;
+  esac
+  echo "!! $2 is running but does not work: $said" >&2
+  return 1
+}
+
+# put_live ENGINE PART IMAGE LAST_GOOD PROBE -- start PART on IMAGE. If it doesn't
+# work there, give the name IMAGE back to LAST_GOOD, start that, and return an error.
+put_live() {
+  if start_part "$2" && works "$1" "$2" "$5"; then return 0; fi
+  echo "!! $2 does not work on its new image. Its latest messages:" >&2
+  show_part "$2" >&2 || true
+  if [ -z "$4" ] || ! "$1" tag "$4" "$3"; then
+    echo "FATAL: $2 does not work, and there is no earlier image to go back to" >&2
+  elif start_part "$2" && works "$1" "$2" "$5"; then
+    echo "FATAL: $2 is running again on the last image that worked; the new one does not work" >&2
+  else
+    echo "FATAL: $2 does not work on the earlier image either, so the image is not the cause -- look at its settings, its filter and the network" >&2
+  fi
+  return 1
+}
+# <<< going live --------------------------------------------------------------
+
 # The trust list sits with root's other config, outside the webroot.
 SIGNERS="$HOME/.config/webswr/allowed_signers"
 check_signers "$SIGNERS"
@@ -294,7 +383,8 @@ pkill -U "$FETCH_UID" 2>/dev/null || true
 cd "$BASE"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
   if [ -h "$FETCHDIR/$f" ] || [ ! -f "$FETCHDIR/$f" ]; then
-    echo "FATAL: fetch output $f is missing or not a regular file" >&2; exit 1
+    echo "FATAL: fetch output $f is missing or not a regular file" >&2
+    false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
   cp "$FETCHDIR/$f" "$BASE/$f"
 done
@@ -303,7 +393,7 @@ cd "$BASE"
 chown -R "$APP_UID:$APP_UID" ./*   # match the website container's user (config.webswr)
 chown root:root .env config.webswr
 chmod 600 .env
-chown root:root update.sh docker-compose.yaml Dockerfile
+chown -R root:root update.sh docker-compose.yaml Dockerfile deploy   # deploy/ holds the filters compose reads
 chown -R root:root "$CHECKOUT_DIR"
 
 # Refresh images and rebuild on the freshly-pulled base while the old
@@ -312,15 +402,41 @@ chown -R root:root "$CHECKOUT_DIR"
 # would never update again (no CVE fixes, and Cloudflare eventually drops
 # old cloudflared versions). Prune only after the new containers are up --
 # pruning first could leave zero images to fall back on.
+#
+# What "going live" above needs to know about compose. Make a new container every
+# time: of a filter file, compose compares only the name, so left to itself it
+# would keep a container running with the file's old contents.
+start_part() { docker compose up -d --force-recreate "$1"; }
+part_id() { docker compose ps -q "$1"; }
+show_part() { docker compose logs --no-color --tail 20 "$1"; }
+
+# The image to go back to is the one each container runs now. Kept by ID: the pull
+# and the build give its name to the new image, and a second name of its own would
+# not survive the prune, which strips an image in use down to one name. (Empty on
+# the very first run.)
+SITE_GOOD="$(docker inspect -f '{{.Image}}' "$STACK_NAME" 2>/dev/null || true)"
+TUNNEL_GOOD="$(docker inspect -f '{{.Image}}' "cloudflared-tunnel-$STACK_NAME" 2>/dev/null || true)"
+SITE_IMAGE="$(docker compose config --images website)"
+TUNNEL_IMAGE="$(docker compose config --images cloudflare_tunnel)"
+
 docker compose pull
 docker compose build --pull
-docker compose up -d
+
+# The site first. If it had to go back to its earlier image, the run ends here and
+# the tunnel is left alone.
+put_live docker website "$SITE_IMAGE" "$SITE_GOOD" site_answers
+TUNNEL_OK=yes
+put_live docker cloudflare_tunnel "$TUNNEL_IMAGE" "$TUNNEL_GOOD" tunnel_connected || TUNNEL_OK=no
 
 # Forensic record: what exactly is deployed right now (git commit + the image
 # ids the containers were created from). With the start/OK banners this makes
 # the log a verifiable timeline of every change that reached production.
 echo "deployed commit: $(git -C "$CHECKOUT" rev-parse HEAD)"
 docker compose images
+if [ "$TUNNEL_OK" = no ]; then
+  echo "the site itself is up to date; only the tunnel is not (see FATAL above)" >&2
+  false   # not `exit 1`: a failing command also logs the ABORTED line
+fi
 # How old is the nginx underneath? Read it before the prune can delete the base
 # image; it is logged last, beside the OK line, where it can't scroll away.
 # Docker's builder doesn't list the base images it uses, so fetch it by name.
@@ -331,7 +447,8 @@ BASE_REPORT="$(base_image_report docker "$BASE_IMAGE")"
 docker system prune -f -a
 
 echo "$BASE_REPORT"
-case "$BASE_REPORT" in
+printf '%s' "$NOT_CHECKED"
+case "$NOT_CHECKED$BASE_REPORT" in
   WARNING*) echo "=== OK $(date -u +%FT%TZ), with a WARNING (line above) ===" ;;
   *)        echo "=== OK $(date -u +%FT%TZ) ===" ;;
 esac

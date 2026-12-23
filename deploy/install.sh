@@ -38,6 +38,7 @@ UNIT_PLACEHOLDER='%h/webswr'
 QUADLET_DIR="${HOME}/.config/containers/systemd"
 UNIT_DIR="${HOME}/.config/systemd/user"
 BIN_DIR="${HOME}/.local/bin"
+CONF_DIR="${HOME}/.config/webswr"
 
 # Print the header comment above (everything from line 2 to the first
 # non-comment line), so usage text can never drift from the real flags.
@@ -215,9 +216,16 @@ render() {  # render <mode> <src> <dest-dir> <path-replacement>
 }
 
 mkdir -p "$QUADLET_DIR" "$UNIT_DIR" "$BIN_DIR"
+install -d -m 0700 "$CONF_DIR"   # also holds the list of keys allowed to deploy
 
 echo "==> Webroot / build context -> $BASE_DIR  (units use: $UNIT_PATH)"
 echo "==> From config.webswr      -> APP_UID=$APP_UID TUNNEL_UID=$TUNNEL_UID STACK_NAME=$STACK_NAME SUBPATH=$SUBPATH"
+
+# Before the units: a container whose filter file is missing doesn't start.
+echo "==> System-call filters     -> $CONF_DIR"
+for f in nginx tunnel; do
+  install -m 0644 "$SCRIPT_DIR/seccomp/$f.json" "$CONF_DIR/seccomp-$f.json"
+done
 
 echo "==> Quadlet units           -> $QUADLET_DIR"
 for f in "$SCRIPT_DIR"/quadlet/*.network "$SCRIPT_DIR"/quadlet/*.build "$SCRIPT_DIR"/quadlet/*.container; do
@@ -252,6 +260,11 @@ cat <<EOF
 
 Installed. Units build from: $BASE_DIR
 (Move or re-clone later? Just re-run this script from the new copy.)
+
+Already running? Changed settings take effect when the containers restart. Do it
+while you can watch, because the nightly job can put back an older image but not
+older settings:
+       systemctl --user restart webswr-website webswr-cloudflared
 
 Next steps (rootless, run as this user):
 

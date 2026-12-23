@@ -9,7 +9,10 @@ Wants=network-online.target
 [Container]
 ContainerName=cloudflared-tunnel-WebSWR
 Image=docker.io/cloudflare/cloudflared:latest
-Exec=tunnel run
+# --metrics: the status page. Left alone, cloudflared shows it to every container
+# on both networks; here only the tunnel's own container can read it. The nightly
+# job asks it whether the tunnel is connected.
+Exec=tunnel --metrics 127.0.0.1:20241 run
 # The tunnel token comes from a podman secret, NOT from a file in the deploy
 # directory -- so it is never in the webroot, the build context, a backup of
 # either, or this unit. Podman injects it as TUNNEL_TOKEN at container start,
@@ -29,8 +32,13 @@ AutoUpdate=registry
 User=17000
 Group=17000
 ReadOnly=true
+# No writable folders at all; see the note in webswr-website.container. cloudflared
+# writes no files.
+ReadOnlyTmpfs=false
 NoNewPrivileges=true
 DropCapability=ALL
+# The system calls cloudflared may make; see the note in webswr-website.container.
+SeccompProfile=%h/.config/webswr/seccomp-tunnel.json
 PodmanArgs=--memory=256m --pids-limit=4096 --cpu-shares=768
 
 # Using Podman UserNS remapping as well for added assurance over UID/GID overlap. Make sure /etc/subuid and

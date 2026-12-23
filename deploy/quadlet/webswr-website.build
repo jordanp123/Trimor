@@ -15,3 +15,8 @@ ImageTag=localhost/webswr-website:latest
 File=%h/webswr/Dockerfile
 SetWorkingDirectory=%h/webswr
 BuildArg=SUBPATH=webswr
+# The Dockerfile only copies files, so nothing needs to run during a build. Should
+# a base image ever bring build commands of its own (ONBUILD), they get no network
+# and no privileges. webswr-update.sh builds with the same two settings.
+Network=none
+PodmanArgs=--cap-drop=ALL

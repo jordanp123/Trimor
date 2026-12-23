@@ -75,6 +75,10 @@ deploy/
     webswr-update.timer            05:00 + up to 15m jitter, catches up if missed
   bin/
     webswr-update.sh             -> ~/.local/bin/
+  seccomp/                       -> ~/.config/webswr/ (the two .json files)
+    nginx.json, tunnel.json        the system calls each program may make
+    try.sh                         tries both on this host before they go live
+    make_filters.py                makes both from Podman's own list
 ```
 
 Units are prefixed `webswr-` because Quadlet units are flat and per-user —
@@ -101,7 +105,8 @@ assembles the webroot, fetches data, builds and starts everything), and enable
 the timer.
 
 `install.sh` is safe to re-run — after editing a unit, pulling a new version, or
-moving the webroot. Flags: `--yes` to accept the detected webroot, `--base-dir
+moving the webroot. Changed units and filters take effect when the containers
+restart: `systemctl --user restart webswr-website webswr-cloudflared`. Flags: `--yes` to accept the detected webroot, `--base-dir
 PATH` (or `WEBSWR_BASE=PATH`) to point elsewhere, `--help` for usage.
 
 **It does the interpolation Quadlet can't.** Quadlet files are systemd units, so
@@ -184,10 +189,9 @@ no longer runs as root.
 same `config.webswr` parsing and validation, same logging (start banner,
 `ABORTED` line with exit code, deployed commit + image ids, size-rotated
 `update.log` in the webroot), same fetch ordering and symlink-guarded copy-back.
-It differs only where rootless requires it — no `setpriv`, no `chown` — and it
-**rolls back to the previous image** if a fresh build starts but the container
-fails to come up. It refuses to run as root. Like `update.sh`, it deploys only
-commits signed by a key you have listed — see the next section.
+It differs only where rootless requires it — no `setpriv`, no `chown`. It refuses
+to run as root. Like `update.sh`, it deploys only commits signed by a key you
+have listed — see [Signed commits](#signed-commits-the-deploy-gate).
 
 ```sh
 systemctl --user start webswr-update.service      # run it now
@@ -198,6 +202,26 @@ systemctl --user list-timers webswr-update.timer  # when is it next due?
 Run it directly with `WEBSWR_BASE=/path/to/webroot ~/.local/bin/webswr-update.sh`
 if your webroot is not `~/webswr` (the timer needs nothing extra — the unit
 carries the path).
+
+**A new image has to prove itself.** It can start and still not work, so after
+restarting a container on its new image the script keeps looking at it: it has to
+stay up, and it has to do its job within a minute. For the site that means
+answering a request from another container; for the tunnel, reporting a connection
+to Cloudflare. If it doesn't, the last image that worked is put back and checked
+in the same way, and the run ends in `ABORTED`. The site goes first, and the
+tunnel is left alone if the site fails. What to know about it:
+
+- The log names the container and the reason, and prints its latest messages.
+- The last images that worked carry the name `last-good` (`podman images | grep
+  last-good`). It moves on only after a new image has passed.
+- **It puts back an image, not settings.** If a changed unit or filter is what
+  broke the container, the older image fails too, and the log says so. That is
+  why `install.sh` asks you to restart the containers while you can watch.
+- **Restarting the server** builds the site's image again (from the nginx image
+  already there), and nothing checks it at that point. After a failed night, find
+  the cause before you restart the server, or start the updater right after it.
+- If the check itself can't be run, the new image stays, and the log says
+  `WARNING … could not be checked`.
 
 If the refresh stops (a source goes away, a history check refuses a download, a
 commit fails the signature gate), the site keeps serving its last good build,
@@ -216,8 +240,108 @@ no place to announce it, so look now and then:
 grep -E 'base image|=== OK|ABORTED' ~/webswr/update.log | tail -2
 ```
 
-The nightly run never replaces the installed script itself. When a commit changes
-`bin/webswr-update.sh`, re-run `install.sh` once that commit has been deployed.
+The nightly run never replaces the installed script, units or filters. When a
+commit changes anything in `deploy/`, re-run `install.sh` once that commit has
+been deployed, and restart the containers if it changed a unit or a filter.
+
+## The system-call filters
+
+Containers share the host's kernel, so a flaw in the kernel is the usual way out
+of one. A program reaches the kernel only through system calls, and Podman
+already refuses those that no ordinary container needs. The two files in
+`seccomp/` go further: each lists what *its* program may call, which is Podman's
+own list minus more than 70 calls that nginx or cloudflared never makes. The most
+important ones:
+
+- **Neither can create a namespace.** Inside one of its own, a program is "root"
+  again and can reach the firewall and driver code where many kernel break-outs
+  start.
+- **nginx can't open a connection**, to anything. It only answers. That holds
+  even if the network settings were wrong.
+- Mounting, the kernel's key store, looking into other programs, running a
+  program from memory, and the rarer kinds of sockets are refused as well.
+
+It is a second line of defence, not a replacement for kernel updates: a flaw in a
+call that the program does need stays open until the host is patched.
+
+`install.sh` copies the files to `~/.config/webswr/`, outside the webroot and the
+checkout, so the nightly job can't change them. (The Docker deployment reads them
+from the webroot instead; see the end of the next section.)
+
+### Try them, then switch them on
+
+Do this the first time, and again whenever the files change. The commit that
+contains them has to be on the server already.
+
+1. Try them. This starts a second copy of both containers with the filters, checks
+   that both work and that the filters really refuse things, and removes the
+   copies. It takes about a minute and doesn't touch the live containers.
+
+   ```sh
+   ~/webswr/Trimor/deploy/seccomp/try.sh
+   ```
+
+2. If it ends with "Both programs work with these filters", install them and
+   restart both containers:
+
+   ```sh
+   ~/webswr/Trimor/deploy/install.sh --yes
+   systemctl --user restart webswr-website webswr-cloudflared
+   ```
+
+3. Check that they are in force. The first two commands should each show one of
+   the two file names, and the last one should say `Function not implemented`:
+
+   ```sh
+   podman inspect WebSWR --format '{{.HostConfig.SecurityOpt}}'
+   podman inspect cloudflared-tunnel-WebSWR --format '{{.HostConfig.SecurityOpt}}'
+   podman exec WebSWR unshare -U true
+   ```
+
+4. Run the updater once and read the end of the log. You want `running and
+   working` twice, then `=== OK`:
+
+   ```sh
+   systemctl --user start webswr-update.service
+   grep -E 'running and working|FATAL|WARNING|=== OK|ABORTED' ~/webswr/update.log | tail -3
+   ```
+
+**The Docker deployment** has nothing to install: the `update.sh` run that brings a
+new or changed filter also puts it in force. Do the very first such run by hand
+and watch it, because the script that can go back to an earlier image only takes
+over in the run after it.
+
+### If a container doesn't work with its filter
+
+A refused call fails with `Function not implemented`, and the program usually logs
+that. To go back to Podman's own list, put a `#` in front of `SeccompProfile=` in
+the installed unit (`~/.config/containers/systemd/webswr-website.container` or
+`webswr-cloudflared.container`), then:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart webswr-website webswr-cloudflared
+```
+
+That lasts until `install.sh` is run again. If a new version of either program
+really does need another call, take it off the list in `make_filters.py`, make the
+files again as below, and commit them.
+
+### Once a year: make them again
+
+Now and then Podman stops allowing a call, usually because of an attack. The two
+files don't notice that by themselves. Podman's current list is
+`/usr/share/containers/seccomp.json` on any machine that has a recent Podman. Copy
+it to where you work on the repo if that is another machine, and in your checkout
+run, with the path to that copy:
+
+```sh
+python3 deploy/seccomp/make_filters.py /usr/share/containers/seccomp.json
+git diff deploy/seccomp      # calls that are gone are fine; read any that are new
+python3 tests/seccomp_test.py
+```
+
+Commit the result, and once it is on the server go through the four steps above.
 
 ## Signed commits (the deploy gate)
 
@@ -451,17 +575,23 @@ cloudflared rejects the token with a confusing auth error.
 The architecture's central claim is that **nginx has no route off the host** —
 it can answer the tunnel and nothing else. That is worth proving rather than
 assuming, especially after a migration (the rootless network stack is netavark,
-not Docker's bridge, so an earlier check doesn't carry over):
+not Docker's bridge, so an earlier check doesn't carry over).
+
+Two things hold it back: its network has no way out, and
+[its filter](#the-system-call-filters) refuses to open connections at all. The
+filter would hide a mistake in the network, so the network is tested from a
+throwaway container beside nginx that doesn't have the filter.
 
 A bare "did it fail?" check is not enough: a probe that never ran produces the
 same non-zero exit as a blocked one. So this runs a **positive control first**
-(the container's own port, which must succeed) and reports elapsed seconds for
-both. It also targets a raw IP rather than a URL — that keeps DNS failure from
+(the site's port, which must succeed) and reports elapsed seconds for both. It
+also targets raw IPs rather than names — that keeps DNS failure from
 masquerading as a routing failure, and leaves nothing for a terminal to mangle
 into a markdown link.
 
 ```sh
-podman exec WebSWR sh -c 'S=$(date +%s); nc -z -w3 127.0.0.1 8080; A=$?; M=$(date +%s); nc -z -w3 1.1.1.1 443; B=$?; E=$(date +%s); echo "own-port(control): exit=$A in $((M-S))s | internet: exit=$B in $((E-M))s"' 2>&1
+SITE=$(podman inspect WebSWR --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+podman run --rm --network webswr-backend --entrypoint sh localhost/webswr-website:latest -c 'S=$(date +%s); nc -z -w3 "$1" 8080; A=$?; M=$(date +%s); nc -z -w3 1.1.1.1 443; B=$?; E=$(date +%s); echo "site(control): exit=$A in $((M-S))s | internet: exit=$B in $((E-M))s"' sh "$SITE" 2>&1
 
 # ...while the site itself keeps serving through the tunnel:
 curl -sI https://your.domain/webswr/ | head -1
@@ -469,21 +599,32 @@ curl -sI https://your.domain/webswr/ | head -1
 
 Reading the result:
 
-| own-port (control) | internet | verdict |
+| site (control) | internet | verdict |
 | --- | --- | --- |
 | `exit=0` | `exit=1` in 0s | **Pass, strongest form** — no route exists, so the kernel refused immediately (`ENETUNREACH`) and no packet was sent |
 | `exit=0` | `exit=1` in ~3s | **Pass** — packets were emitted and silently dropped downstream |
-| `exit=1` | anything | **Void** — `nc` is missing or `-z` unsupported here; the probe never ran, so the second column means nothing |
-| anything | `exit=0` | **Fail** — nginx has a route off the host |
+| `exit=1` | anything | **Void** — the probe couldn't even reach the site, so the second column means nothing |
+| anything | `exit=0` | **Fail** — nginx's network has a route off the host |
 
-For proof by configuration rather than by probe, `podman exec WebSWR ip route`
-should show **no `default` line** at all.
+That tests the network. To see that nginx itself is on that network and no other,
+count the routes its container has. It should say `1 route(s), 0 to the internet`:
+
+```sh
+podman exec WebSWR awk 'NR > 1 { n++; if ($2 == "00000000") d++ } END { print n+0 " route(s), " d+0 " to the internet" }' /proc/net/route
+```
+
+And the filter: from inside nginx's container not even its own port can be
+reached. This should end in `Function not implemented`:
+
+```sh
+podman exec WebSWR wget -q -O /dev/null http://127.0.0.1:8080/
+```
 
 Worth re-running whenever Podman, the host kernel, or the network config
 changes. A few more one-liners for the same reason:
 
 ```sh
-podman inspect WebSWR --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}}'
+podman inspect WebSWR --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}'
 podman top WebSWR huser user            # host UID vs in-container UID (UserNS mapping)
 podman secret ls                        # the token exists and is dated
 systemctl --user list-timers webswr-update.timer
@@ -521,6 +662,8 @@ that `update.log` is written owner-only (0600) for the same reason.
 
 ## Just want it running?
 
-`podman compose up -d` (or `podman-compose`) will usually run the repo's
-`docker-compose.yaml` unchanged. That is the quickest path; this directory is
-the more idiomatic, systemd-native destination.
+`podman-compose up -d` will usually run the repo's `docker-compose.yaml`
+unchanged. That is the quickest path; this directory is the more idiomatic,
+systemd-native destination. (`podman compose`, with a space, often hands the work
+to `docker-compose`, and that can't pass the system-call filters on to Podman: the
+containers then don't start.)

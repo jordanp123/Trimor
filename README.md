@@ -60,7 +60,8 @@ There is **no build step** — the scripts are plain classic `<script>` files.
 The repo ships the production deployment two equivalent ways — a hardened
 `nginx/nginx-unprivileged` container behind a `cloudflared` tunnel, refreshed
 daily (fetch → verify every new commit is signed by a key you listed → regenerate
-market/CAPE data → rebuild → restart):
+market/CAPE data → rebuild → restart → check that both containers work, or put the
+last image that did back):
 
 - **[`deploy/`](deploy/) — rootless Podman + systemd Quadlets.** What this
   project's own server runs: no root-owned daemon, the daily job runs
@@ -70,7 +71,9 @@ market/CAPE data → rebuild → restart):
 
 Both read the same `config.webswr`, and `tests/deploy_parity.py` fails the test
 suite if their hardening, UIDs, limits, network rules or deploy-script
-invariants ever drift apart.
+invariants ever drift apart. In both, each container may make only the system
+calls its program needs
+([how, and how to try it on your host](deploy/README.md#the-system-call-filters)).
 
 ### Docker Compose
 
@@ -96,7 +99,7 @@ nightly update can never overwrite your settings. It contains no secrets.
 See [`deploy/`](deploy/) for the Podman path, including a step-by-step guide for
 **converting an existing Docker deployment** — it runs both stacks side by side
 so the cutover has no downtime and rolls back with one command.
-(`podman compose up -d` on the compose file usually works too.)
+(`podman-compose up -d` on the compose file usually works too.)
 
 ## Tests
 
@@ -119,7 +122,12 @@ deliberately reformat (money fields) or reset (an unknown dropdown choice). Alon
 Podman deployments in step, a deploy-gate test runs the update scripts'
 signature check against real signed, unsigned and foreign-signed commits, and
 another checks that those scripts warn when the nginx image they build on has
-stopped being updated.
+stopped being updated. Two more cover the containers themselves: one works out
+what the system-call filters would answer, for calls that must be refused and for
+calls the programs need; the other runs both update scripts from start to finish
+through about 20 situations, such as a new image that crashes or never answers. No test
+needs Podman or Docker, so they can't show how the real ones behave:
+`deploy/seccomp/try.sh` does that for the filters, on the server.
 
 ## How the data is built
 
@@ -204,6 +212,9 @@ stride; a few things with a date on them still need a person:
   figures from the Trustees' cohort table.
 - **If the US corporate tax rate changes**, update `TAX_STEPS` and `TAX_NOW` in
   `tools/fetch_cape.py` (they feed the adjusted CAPE used as a cross-check).
+- **The containers' system-call filters** are made from Podman's own list, which
+  changes now and then. Make them again from the current one
+  ([how](deploy/README.md#once-a-year-make-them-again)).
 
 The pipeline is deliberately strict: if a source changes its format, or a value
 falls outside its sanity range, the run stops and the site keeps serving its
@@ -231,7 +242,8 @@ data/market-data.json GENERATED: same data as JSON, for diffing/audit
 tools/fetch_data.py   reproducible data pipeline (Python stdlib only)
 tools/fetch_cape.py   CAPE series + current valuation, same rules
 tools/shiller.py      finds, reads and checks Robert Shiller's workbook (via tools/xls.py)
-tests/                headless tests (engine, UI smoke, security)
+tests/                headless tests (engine, UI smoke, security, deployment)
+deploy/               the rootless Podman deployment, and both containers' system-call filters
 SECURITY.md           threat model and hardening
 ```
 
