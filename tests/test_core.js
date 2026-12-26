@@ -186,6 +186,46 @@ assert(rSafe.successRate === 1 && rSafe.lowestReal.min > 0,
   assert(tie.representative.best.success === true,
     "best case is a SURVIVING cycle whenever any survived (got " +
     tie.representative.best.startYear + ", success=" + tie.representative.best.success + ")");
+  // VPW without a floor: every cycle lasts and ends at $0, so all of them tie, and what
+  // they paid out decides. Rounding noise used to: it could name one start year as the
+  // worst AND the best case. Checked against the year-by-year table's own figures.
+  (function () {
+    var p = P({ feeRate: 0.001, spending: { strategy: "vpw", vpwReturn: 0.034 } });
+    var s = core.runHistorical(p, data), rep = s.representative;
+    var paid = {}, all = s.sampleSeries.map(function (c) {
+      var rows = core.traceHistorical(p, data, c.startYear).rows;
+      paid[c.startYear] = rows.reduce(function (sum, y) { return sum + y.spend / y.deflStart; }, 0) / rows.length;
+      return paid[c.startYear];
+    }).sort(function (a, b) { return a - b; });
+    assert(all.length === s.total && s.failed === 0 && s.endingReal.max < 0.01, "VPW: all " + s.total + " cycles last and end at $0");
+    [["worst", 0], ["median", Math.floor(s.total / 2)], ["best", s.total - 1]].forEach(function (k) {
+      var c = rep[k[0]];
+      assert(near(paid[c.startYear], all[k[1]], 0.01) && near(c.meanSpend, all[k[1]], 0.01),
+        "VPW's " + k[0] + " case is the one that paid out " + money(all[k[1]]) + " a year (" + c.startYear + ": " + money(paid[c.startYear]) + ")");
+    });
+    assert(all[s.total - 1] > 1.5 * all[0], "...and they are far apart (" + money(all[0]) + " to " + money(all[s.total - 1]) + ")");
+  })();
+  // The whole order on made-up cycles: first those that ran dry, the earliest first, then
+  // by what is left, and only if that is equal to the cent by what was paid out.
+  (function () {
+    var C = function (name, failedYear, left, spent) {
+      return { startYear: name, success: failedYear < 0, failedYear: failedYear, endValue: left, endValueReal: left,
+        series: [100, 90, 80, left], realSeries: [100, 90, 80, left], realWithdrawals: [spent, spent, spent], floorYears: 0 };
+    };
+    var order = [C("dry in 1", 0, 0, 90), C("dry in 3", 2, 0, 5), C("nothing left, paid 40", -1, 0.004, 40),
+      C("nothing left, paid 50", -1, 0, 50), C("a cent left, paid 10", -1, 0.01, 10), C("500 left, paid 1", -1, 500, 1)];
+    var ok = true, tried = 0;
+    for (var from = 0; from < order.length; from++) for (var to = from + 1; to <= order.length; to++) {
+      var part = order.slice(from, to), mid = part[Math.floor(part.length / 2)].startYear;
+      [part, part.slice().reverse(), part.slice(1).concat(part[0])].forEach(function (cycles) {
+        var r = core.summarize(P({ years: 3 }), cycles, {}).representative; tried++;
+        if (r.worst.startYear !== part[0].startYear || r.median.startYear !== mid || r.best.startYear !== part[part.length - 1].startYear) {
+          ok = false; console.log("    " + [r.worst.startYear, r.median.startYear, r.best.startYear].join(" | "));
+        }
+      });
+    }
+    assert(ok, "worst, median and best follow that order, whatever order the cycles come in (" + tried + " tries)");
+  })();
   // A floor nothing can pay fails everywhere -- including the cycles that once
   // "survived" only by running out in their final year (1971 was the "best").
   var grim = core.runHistorical(P({
@@ -739,6 +779,37 @@ console.log("SAFEMAX (100% success, 30yr 75/25)= " + money(safe) +
   " (" + (safe / 1e6 * 100).toFixed(2) + "% SWR)");
 assert(safe > 20000 && safe < 50000, "SAFEMAX plausible");
 
+// 6a) Plans that live mainly on income. The search used to stop at the portfolio itself,
+// so $50k saved and $60k a year of income was told $49.9k a year instead of $62k.
+(function () {
+  var income = function (over) { return Object.assign({ amount: 60000, start: 1, end: 30, cola: true, taxed: false }, over || {}); };
+  var small = function (over) { return P(Object.assign({ initialValue: 50000, incomes: [income()] }, over || {})); };
+  var at = function (p, x) { return core.runHistorical(Object.assign({}, p, { spending: { strategy: "constant", initial: x } }), data).successRate; };
+  [["income", small({ feeRate: 0.001 })], ["taxed income", small({ taxRate: 0.15, incomes: [income({ taxed: true })] })],
+   ["income among the adjustments", small({ incomes: [], adjustments: [{ kind: "income", amount: 60000, start: 1, end: 30, cola: true }] })],
+   ["income from year 5", small({ initialValue: 300000, incomes: [income({ start: 5 })] })]].forEach(function (k) {
+    var max = core.solveSpending(k[1], data, 0.95);
+    assert(at(k[1], max) >= 0.95 && at(k[1], max + 100) < 0.95,
+      k[0] + ": " + money(max) + " a year reaches 95%, $100 more doesn't (" + (100 * at(k[1], max + 100)).toFixed(1) + "%)");
+  });
+  assert(core.solveSpending(small({ feeRate: 0.001 }), data, 0.95) > 60000, "the income itself can be spent, not just the portfolio");
+  // Where the answer IS all the money there is in year one.
+  assert(near(core.solveSpending(small({ years: 1 }), data, 1), 110000, 1), "a one-year plan can spend the portfolio and the income");
+  assert(near(core.solveSpending(small({ years: 1, taxRate: 0.2, incomes: [income({ taxed: true })] }), data, 1), 88000, 1), "...less the tax on both");
+  assert(near(core.solveSpending(small({ years: 2, incomes: [income({ start: 2 })] }), data, 1), 50000, 1), "income that starts in year two doesn't pay for year one");
+  // The guardrail solver's limits had the same assumption. This floor is 60 times the
+  // portfolio, so the search for a ceiling used to look below it, and called a plan fine
+  // without any ceiling that fails without one.
+  var saver = small({ initialValue: 1000, years: 23, incomes: [income({ amount: 70000, end: 20 })], spending: { strategy: "percent", percent: 0.5, floor: 60000 } });
+  var capped = function (c) { return core.runHistorical(Object.assign({}, saver, { spending: Object.assign({ ceiling: c }, saver.spending) }), data).successRate; };
+  var c = core.solveGuardrail(saver, data, { solveFor: "ceiling", target: 0.95 });
+  assert(capped(null) < 0.95, "a saver on half the portfolio a year fails without a ceiling (" + (100 * capped(null)).toFixed(1) + "%)");
+  assert(c.feasible && !c.unbounded && c.value >= 60000 && capped(c.value) >= 0.95 && capped(c.value + 500) < 0.95,
+    "...and is given one, above the floor: " + money(c.value));
+  var f = core.solveGuardrail(small({ spending: { strategy: "percent", percent: 0.04 } }), data, { solveFor: "floor", target: 0.95 });
+  assert(f.feasible && f.value > 60000, "a floor can be above the portfolio when income pays for it (" + money(f.value) + ")");
+})();
+
 // 6b) Solver against Monte Carlo: deterministic (fixed seed) and harsher than historical.
 if (self.SWR.mc) {
   var mcRun = function (pp, dd) { return self.SWR.mc.run(pp, dd, { method: "bootstrap", trials: 1500, seed: 99, successOnly: true }); };
@@ -1015,6 +1086,23 @@ if (self.SWR.amortize) {
   assert(am2.payoffMonths < 360 && am2.totalInterest < am.totalInterest, "extra payments save time + interest");
   assert(Math.abs(self.SWR.amortize.schedule({ principal: 12000, apr: 0, months: 12 }).payment - 1000) < 1e-6, "0% loan = principal/months");
   assert(self.SWR.amortize.schedule({ principal: 1e9, apr: 5, months: 9999999 }).rows.length <= self.SWR.amortize.MAX_MONTHS, "loan term hard-capped (no hang)");
+  // Every loan the page accepts ends with its term, and costs its payments less the
+  // principal. Long loans at high rates used to end in month one without any interest,
+  // and very large ones a month late, on what rounding had left.
+  (function () {
+    var wrong = [], n = 0;
+    [1000, 350000, 1e12, 1e13].forEach(function (P) {
+      [0, 0.5, 6.5, 12, 25, 50, 75, 100].forEach(function (apr) {
+        [1, 12, 180, 360, 480, 900, 1200].forEach(function (months) {
+          var s = self.SWR.amortize.schedule({ principal: P, apr: apr, months: months }), cost = s.payment * months - P; n++;
+          var falls = s.rows.every(function (r, k) { return r.balance <= (k ? s.rows[k - 1].balance : P) && r.principal >= 0; });
+          if (s.principal !== P || s.payoffMonths !== months || s.rows[s.rows.length - 1].balance !== 0 || !falls ||
+              Math.abs(s.totalInterest - cost) > 1e-9 * s.totalPaid + 0.01) wrong.push("$" + P + " " + apr + "% " + months + " months: ends in " + s.payoffMonths);
+        });
+      });
+    });
+    assert(!wrong.length, n + " loans from $1,000 to $10 trillion end with their term and cost what their payments say (" + wrong.slice(0, 3).join("; ") + ")");
+  })();
 }
 
 // 13) Spending breakdown (real / today's $).

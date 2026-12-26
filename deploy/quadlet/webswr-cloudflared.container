@@ -22,15 +22,14 @@ Exec=tunnel --metrics 127.0.0.1:20241 run
 Secret=webswr-tunnel-token,type=env,target=TUNNEL_TOKEN
 Network=webswr-backend.network
 Network=webswr-egress.network
-# Marks the image eligible for `podman auto-update`, which webswr-update.timer
-# does NOT run -- webswr-update.sh pulls this image explicitly every night. The
-# label only matters if you also enable podman's own podman-auto-update.timer
-# (shipped disabled) to cover every container on the host.
-AutoUpdate=registry
+# No AutoUpdate= here: webswr-update.sh pulls this image every night, checks that the
+# tunnel works on it and goes back if not. `podman auto-update` would skip all that.
 
 # --- hardening (1:1 with the compose service) ---
 User=17000
 Group=17000
+# See the note in webswr-website.container.
+WorkingDir=/
 ReadOnly=true
 # No writable folders at all; see the note in webswr-website.container. cloudflared
 # writes no files.

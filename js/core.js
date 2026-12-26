@@ -29,7 +29,7 @@
 
   // Withdrawal rate for the CAPE (Big ERN) rule: a + b * (1/CAPE), where 1/CAPE is
   // the cyclically-adjusted earnings yield (CAEY). Exposed for the UI's current-
-  // rate readout and for tests. Defaults a=1.5%, b=0.5 come from ERN's SWR series.
+  // rate readout and for tests. The page starts at a=1.75%, b=0.5 (ERN's SWR series).
   function capeRate(a, b, cape) {
     return cape > 0 ? a + b / cape : a;
   }
@@ -410,6 +410,7 @@
     // $40k or $400k, and per-cycle so a CAPE plan's varying first year is
     // compared against itself.
     const allSpend = [], worstPer = [], avgPer = [], floorRatio = [];
+    const meanSpend = new Array(total).fill(0); // avgPer again, by cycle: it gets sorted
     for (let c = 0; c < total; c++) {
       const rw = cycles[c].realWithdrawals;
       const funded = cycles[c].failedYear >= 0 ? cycles[c].failedYear : N;
@@ -421,7 +422,7 @@
         sum += v; cnt++;
       }
       if (cnt) {
-        worstPer.push(mn); avgPer.push(sum / cnt);
+        worstPer.push(mn); avgPer.push(sum / cnt); meanSpend[c] = sum / cnt;
         if (rw[0] > 0) floorRatio.push(mn / rw[0]);
       }
     }
@@ -465,49 +466,27 @@
       })() : null,
     };
 
-    // Identify representative cycles by REAL ending value -- purchasing power,
-    // the same basis as the endingReal percentiles and the chart's default
-    // view. Ranking on nominal (as this once did) picks different cycles
-    // entirely: 30-year cumulative inflation runs from ~1.5x for a 1903
-    // retiree to ~3.7x for a 1975 one, so the "worst" nominal cycle can be
-    // mid-pack in real terms -- which left the Worst-case block disagreeing
-    // with the Minimum stat beside it, and the chart's red "worst" line drawn
-    // above cycles that really ended lower.
-    let worst = 0, best = 0, medianIdx = 0;
-    const sortedByEnd = cycles.map((c, i) => [c.endValueReal, i]).sort((a, b) => a[0] - b[0]);
-    // Same $0 tie in the other direction: when every cycle is exhausted the
-    // maximum ties at zero, and picking the last tied index can label the BEST
-    // case "Failed" while a survivor exists (measured: 50/50 stocks-gold with a
-    // $90k floor showed best = 1996 "Failed yr 15" though 1971 survived).
-    // Survivors beat failures; then the largest ending; among failures alone,
-    // lasting longest is the best outcome available.
-    for (let i = 1; i < cycles.length; i++) {
-      const cur = cycles[best], cand = cycles[i];
-      const betterThanCurrent = cur.success !== cand.success
-        ? cand.success                                    // a survivor beats any failure
-        : cand.success
-          ? cand.endValueReal > cur.endValueReal          // both survived: more left is better
-          : cand.failedYear > cur.failedYear;             // both failed: lasting longer is better
-      if (betterThanCurrent) best = i;
-    }
-    // "Worst" cannot be chosen on ending value alone. A cycle that ran dry and a
-    // cycle that spent its last dollar in the FINAL year both end at exactly $0
-    // (the latter counts as completing the plan), so a tie at zero could hand
-    // the Worst-case slot to a cycle labelled "Survived" while other cycles
-    // genuinely failed -- reported from production: 97.7% success, yet Worst
-    // case showed 1965 "Survived" while 1966/68/69 had actually failed.
-    // Order: real failures first, then whichever ran dry EARLIEST, then (if
-    // nothing failed) the smallest ending balance.
-    for (let i = 1; i < cycles.length; i++) {
-      const cur = cycles[worst], cand = cycles[i];
-      const worseThanCurrent = cur.success !== cand.success
-        ? !cand.success                                   // a failure beats any survivor
-        : !cand.success
-          ? cand.failedYear < cur.failedYear              // both failed: earlier ruin is worse
-          : cand.endValueReal < cur.endValueReal;         // both survived: less left is worse
-      if (worseThanCurrent) worst = i;
-    }
-    medianIdx = sortedByEnd[Math.floor(sortedByEnd.length / 2)][1];
+    // The worst, median and best cycle: put them all in order, worst first, and take
+    // the first, the middle and the last.
+    //   - One that ran dry is worse than one that didn't, and the earlier the worse.
+    //     Ending value alone can't tell them apart: a cycle that failed and one that
+    //     spent its last dollar in the FINAL year (which completes the plan) both end
+    //     at $0, so "Worst case: Survived" once stood beside a 97.7% success rate.
+    //   - Of two that lasted, the one that ends with less is worse. In REAL terms,
+    //     like the percentiles and the chart: prices rose 1.5x over the 30 years from
+    //     1903 and 3.7x over those from 1975, so nominal dollars pick other cycles.
+    //   - If they end with the same amount to the cent, the one that had less to spend
+    //     is worse. VPW spends the balance down to $0 whatever happens, so every one of
+    //     its cycles ties; rounding noise used to pick them, and could name the same
+    //     start year as the worst AND the best case.
+    const cents = (x) => Math.round(x * 100);
+    const inOrder = cycles.map((c, i) => i).sort((i, j) => {
+      const a = cycles[i], b = cycles[j];
+      if (a.success !== b.success) return a.success ? 1 : -1;
+      if (!a.success) return a.failedYear - b.failedYear;
+      return cents(a.endValueReal) - cents(b.endValueReal) || cents(meanSpend[i]) - cents(meanSpend[j]);
+    });
+    const worst = inOrder[0], medianIdx = inOrder[Math.floor(total / 2)], best = inOrder[total - 1];
 
     // Retain a sample of trajectories for the spaghetti chart.
     const keep = opts.keepSeries || total;
@@ -550,18 +529,19 @@
       histogram: hist,
       sampleSeries,
       representative: {
-        worst: cycleMeta(cycles[worst]),
-        median: cycleMeta(cycles[medianIdx]),
-        best: cycleMeta(cycles[best]),
+        worst: cycleMeta(cycles[worst], meanSpend[worst]),
+        median: cycleMeta(cycles[medianIdx], meanSpend[medianIdx]),
+        best: cycleMeta(cycles[best], meanSpend[best]),
       },
     };
   }
 
-  function cycleMeta(c) {
+  function cycleMeta(c, meanSpend) {
     return {
       startYear: c.startYear, success: c.success, failedYear: c.failedYear,
       complete: c.complete !== false, observedYears: c.observedYears,
       endValue: c.endValue, endValueReal: c.endValueReal,
+      meanSpend, // average yearly spending in today's dollars, over the years it lasted
     };
   }
 
@@ -763,10 +743,15 @@
   // Capped here, not by the caller: each iteration is a full engine run, so the
   // count is a work bound and must hold whatever is passed in.
   const MAX_SOLVE_ITERS = 40;
+  // All the money there is in year one: the portfolio and that year's income. Spending
+  // more than this fails at once, so no answer can lie above it. (The portfolio alone
+  // used to be the limit, which was too low for plans that live mainly on income: $50k
+  // saved and $60k a year of income was told $49.9k instead of $62k.)
+  function yearOneMoney(p) { return p.initialValue + flows(p, 0, 1).income; }
   function solveSpending(p, data, target, runner, onProgress, iters) {
     runner = runner || runHistorical;
     iters = iters > 0 ? Math.min(MAX_SOLVE_ITERS, Math.round(iters)) : 28;
-    let lo = 0, hi = p.initialValue; // nobody sustainably spends the whole portfolio/yr
+    let lo = 0, hi = yearOneMoney(p);
     for (let it = 0; it < iters; it++) {
       const mid = (lo + hi) / 2;
       const pp = Object.assign({}, p, {
@@ -828,20 +813,21 @@
     if (solveFor === "floor") {
       // Floor lives in [0, hiCap]; it can never exceed the ceiling (a floor above
       // the cap is contradictory). success(0) is the best you can do.
-      const hiCap = base.ceiling != null ? base.ceiling : p.initialValue;
+      const hiCap = base.ceiling != null ? base.ceiling : yearOneMoney(p);
       const sBest = successAt(0);
       if (sBest + 1e-12 < target) out = { feasible: false, reason: "target", bestSuccess: sBest };
       else if (successAt(hiCap) >= target) out = { feasible: true, value: hiCap, atCap: true };
       else out = { feasible: true, value: bisect(0, hiCap) };
     } else {
       // Ceiling lives in [floor, BIG]; BIG is large enough to be effectively no
-      // cap (spending is bounded by the portfolio anyway). Capping at the floor
+      // cap (spending is a share of the portfolio), and never below the floor, which
+      // income can put above any multiple of a small portfolio. Capping at the floor
       // gives constant spending = the best achievable success.
       const floor = base.floor != null ? base.floor : 0;
-      const BIG = (p.initialValue > 0 ? p.initialValue : 1e7) * 50;
+      const BIG = (Math.max(p.initialValue, floor) || 1e7) * 50;
       const sCapped = successAt(floor);
       if (sCapped + 1e-12 < target) out = { feasible: false, reason: "floorTooHigh", bestSuccess: sCapped };
-      else if (successAt(BIG) >= target) out = { feasible: true, value: Infinity, unbounded: true };
+      else if (successAt(Infinity) >= target) out = { feasible: true, value: Infinity, unbounded: true };
       else out = { feasible: true, value: bisect(floor, BIG) };
     }
     out.solveFor = solveFor;

@@ -30,6 +30,15 @@ runbundle "security (hostile hash + input caps)" \
   "$DIR/js/core.js" "$DIR/js/montecarlo.js" "$DIR/js/mortality.js" "$DIR/js/amortize.js" "$DIR/js/compound.js" "$DIR/js/charts.js" "$DIR/js/qrcode.js" \
   "$DIR/js/ui.js" "$DIR/tests/security_test.js"
 
+# Late answers: Monte Carlo runs and solvers finish after the user has moved on to
+# another plan, a print or a search. The bundles above have no Worker, so there everything
+# is answered at once; this one has a stand-in that does the real js/worker.js's work
+# when the test says so.
+runbundle "late answers (Monte Carlo results stay with their plan)" \
+  "$DIR/tests/dom_shim.js" "$DIR/tests/fake_worker.js" "$DIR/js/market-data.js" "$DIR/js/cape-data.js" "$DIR/js/mortality-data.js" "$DIR/js/stats.js" \
+  "$DIR/js/core.js" "$DIR/js/montecarlo.js" "$DIR/js/mortality.js" "$DIR/js/amortize.js" "$DIR/js/compound.js" "$DIR/js/charts.js" "$DIR/js/qrcode.js" \
+  "$DIR/js/worker.js" "$DIR/js/ui.js" "$DIR/tests/late_answers.js"
+
 # The data pipeline against the calendar: a newly published year must be
 # accepted with nobody editing the pipeline (it once pinned "ends 2025", which
 # would have stopped every deploy in January), and a year still in progress or

@@ -245,9 +245,16 @@ and a new one can start and still not work, as can a program with a new filter. 
 each container has to stay up on it and do its job (the site answers, the tunnel
 reports a connection) within a minute. Otherwise the last image and filter that
 worked are put back and the run ends in `ABORTED`. The container that asks the site
-for a page runs the image on trial, so it is locked in like the others.
-`tests/update_run_test.sh` runs both update scripts from start to finish through
-about 30 situations, with stand-ins for Podman and Docker.
+for a page runs the image on trial, so it is locked in like the others and gets 30
+seconds. `tests/update_run_test.sh` runs both update scripts from start to finish
+through more than 30 situations, with stand-ins for Podman and Docker.
+
+**What an image says or asks for is not trusted either.** The log of a run quotes a
+container that doesn't work. Such text is cut short, stripped of control characters
+(which a terminal would obey) and marked as the container's, so it can neither fill
+the log nor pass for an `=== OK` line. An image also names the folder its program
+starts in, and Podman before 5.7.1 could be made to create an empty one outside the
+container that way. Here that folder is fixed (`/`).
 
 **Nothing to spare, in builds or at run time.** Building the site's image only
 copies files, so builds get no network and, under Podman, no privileges, in case a

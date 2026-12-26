@@ -14,7 +14,7 @@
   "use strict";
   const SWR = (root.SWR = root.SWR || {});
 
-  const MAX_YEARS = 200, MAX_TIMES = 365, MAX_AMOUNT = 1e12;
+  const MAX_YEARS = 200, MAX_TIMES = 365, MAX_AMOUNT = 1e13; // $10 trillion, the page's own limit
 
   const clamp = (v, lo, hi, d) => {
     v = +v;

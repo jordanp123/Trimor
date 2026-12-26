@@ -113,23 +113,26 @@ sh tests/run.sh
 Three suites run: the engine + Monte Carlo math (validated against known results
 like the 4% rule ≈ 97% and SAFEMAX ≈ 3.8%), a UI smoke/integration test that
 drives the real form-to-render path through a tiny DOM shim, and a **security
-suite** that loads the app with a hostile share-link and asserts the input bounds
-hold (see `SECURITY.md`). A **fuzz test** then loads the page with 41 hostile
-share links (hand-built worst cases plus a seeded random batch, so a failure
-reproduces exactly) and checks that each is refused or runs cleanly, and that
-the link was restored in full: every row, and every value the page doesn't
-deliberately reformat (money fields) or reset (an unknown dropdown choice). Alongside them, Python checks keep the Docker and
-Podman deployments in step, a deploy-gate test runs the update scripts'
-signature check against real signed, unsigned and foreign-signed commits, and
-another checks that those scripts warn when the nginx image they build on has
-stopped being updated, and a third that their log starts a new file each week
-without losing a line. Two more cover the containers themselves: one works out
-what the system-call filters would answer, for calls that must be refused and for
-calls the programs need; the other runs both update scripts from start to finish
-through about 30 situations, such as a new image that crashes or a new filter that
-gets in a program's way. No test needs Podman or Docker, so they can't show how the
-real ones behave:
-`deploy/seccomp/try.sh` does that for the filters, on the server.
+suite** that loads the app with a hostile share-link and asserts the input
+bounds hold (see `SECURITY.md`). A **fuzz test** then loads the page with 41
+hostile share links (hand-built worst cases plus a seeded random batch, so a
+failure reproduces exactly) and checks that each is refused or runs cleanly, and
+that the link was restored in full: every row, and every value the page doesn't
+deliberately reformat (money fields) or reset (an unknown dropdown choice). One
+more runs the page beside a stand-in for its background worker that answers
+late, or not at all, and checks that every result stays with the plan it was
+made for. Alongside them, Python checks keep the Docker and Podman deployments
+in step, a deploy-gate test runs the update scripts' signature check against
+real signed, unsigned and foreign-signed commits, and another checks that those
+scripts warn when the nginx image they build on has stopped being updated, and a
+third that their log starts a new file each week without losing a line. Two more
+cover the containers themselves: one works out what the system-call filters
+would answer, for calls that must be refused and for calls the programs need;
+the other runs both update scripts from start to finish through more than 30
+situations, such as a new image that crashes, one that tries to forge the log,
+or a new filter that gets in a program's way. No test needs Podman or Docker, so
+they can't show how the real ones behave: `deploy/seccomp/try.sh` does that for
+the filters, on the server.
 
 ## How the data is built
 

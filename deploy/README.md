@@ -225,7 +225,8 @@ doesn't, the last image and [filter](#the-system-call-filters) that worked are p
 back and checked in the same way, and the run ends in `ABORTED`. The site goes
 first, and the tunnel is left alone if the site fails. What to know about it:
 
-- The log names the container and the reason, and prints its latest messages.
+- The log names the container and the reason, and prints its latest messages, each
+  behind a `|` so that none can pass for a line of the run itself.
 - The last images that worked carry the name `last-good` (`podman images | grep
   last-good`). It moves on only after a new image has passed.
 - **It doesn't put back a unit.** If a changed unit is what broke the container, the
@@ -233,7 +234,7 @@ first, and the tunnel is left alone if the site fails. What to know about it:
   restart the containers while you can watch if it changed one.
 - The container that asks the site for a page is thrown away afterwards. It runs the
   image on trial, so it is locked in like the others: no privileges, nothing to
-  write to, little memory, and the tunnel's filter.
+  write to, little memory, the tunnel's filter, and 30 seconds to finish.
 - **Restarting the server** builds the site's image again (from the nginx image
   already there), and nothing checks it at that point. After a failed night, find
   the cause before you restart the server, or start the updater right after it.
@@ -712,11 +713,11 @@ that only their owner can read the update logs (0600), for the same reason.
 - **Rootless `--cpus`** needs cgroups v2 CPU delegation. If the container fails
   to start citing cgroups, drop `--cpus=1` from `PodmanArgs=`; the memory and
   pids limits work regardless.
-- **`AutoUpdate=registry`** on the tunnel only marks it eligible for `podman
-  auto-update`. `webswr-update.timer` doesn't run that — the updater pulls the
-  tunnel image explicitly every night. To cover *every* container on the host,
-  also enable podman's own timer (it ships disabled):
-  `systemctl --user enable --now podman-auto-update.timer`.
+- **Leave `AutoUpdate=` out of these units.** The updater already pulls the tunnel
+  image every night, and it checks that the tunnel works on it and goes back if
+  not. `podman auto-update` and its timer would swap the image without any of
+  that. They touch only containers whose unit has that line, so you can still use
+  them for others under the same account.
 - **The `.build` unit** exists so a cold `systemctl --user start
   webswr-website.service` works without a manual build. The updater rebuilds the
   same tag with `--pull` each morning, which is what keeps the nginx base image

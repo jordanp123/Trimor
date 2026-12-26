@@ -67,19 +67,18 @@
     return Number.isInteger(y) && y >= 2000 && y <= 2200 ? y : THIS_YEAR;
   };
   const state = { historical: null, montecarlo: null, mode: "historical", dollar: "real", solveBasis: "historical", gsolveBasis: "historical", params: null, data: null, view: "main", loan: null, loanDone: false, compound: null, compoundDone: false, compTiming: "start" };
-  let worker = null, workerOK = true, solvePending = null;
-  let solving = false, solveTimer = null, solveFallback = null;
-  let printPending = false; // a Print click waiting on an in-flight Monte Carlo pass
+  let worker = null, workerOK = true;
+  let owed = [];   // what the worker still has to answer, oldest first: each does that job here instead
+  let mcRun = 0;   // the run that a Monte Carlo pass belongs to
+  let solvePending = null, solveTimer = null;  // a Monte Carlo solver waiting for its answer
+  let printPending = false, printTimer = null; // a Print click waiting on an in-flight Monte Carlo pass
   // If the Worker doesn't make progress on a solve within this window (e.g. a
   // stale cached worker without the 'solve' handler, or a worker error), run the
   // solve inline instead. Re-armed on every progress tick, so a healthy worker
   // never trips it.
   function armSolveTimer() {
-    if (solveTimer) clearTimeout(solveTimer);
-    solveTimer = setTimeout(function () {
-      solveTimer = null;
-      if (solving && solveFallback) solveFallback();
-    }, 3000);
+    clearTimeout(solveTimer);
+    solveTimer = setTimeout(() => { if (solvePending) workHere(); }, 3000);
   }
 
   // ---------- tiny DOM helper ----------
@@ -239,6 +238,12 @@
   const MAX_PORTFOLIO = 1e13;  // $10 trillion ceiling guards against overflow/Infinity
   const MAX_NOTE = 24;         // per-row note tag; also caps hash-planted strings
 
+  // The strategies whose panel SHOWS the spending floor and ceiling. What was typed
+  // there stays in its box when another strategy is chosen, and must then neither
+  // steer the run (the engine would clamp Guyton's spending with it) nor be printed
+  // as part of the plan.
+  const hasBounds = (strategy) => ["percent", "vpw", "cape"].indexOf(strategy) >= 0;
+
   function buildParams() {
     const allocation = {};
     for (const id in ALLOC) allocation[ALLOC[id]] = num(id, 0) / 100;
@@ -254,11 +259,7 @@
       capeB: clampNum("capeB", 0.5, 0, 10),         // slope b on the earnings yield
       cape0: currentCape(),                        // starting CAPE for forward mode (shipped)
     };
-    // Floor/ceiling only exist for the strategies whose panel SHOWS the boxes.
-    // The engine also clamps Guyton spending when these are set, so copying
-    // them unconditionally let a value typed under "Percentage of portfolio"
-    // keep steering a Guyton run from a hidden field.
-    if (strategy === "percent" || strategy === "vpw" || strategy === "cape") {
+    if (hasBounds(strategy)) {
       const fl = parseFloat(stripNum($("spendFloor").value)); if (isFinite(fl)) sp.floor = fl;
       const cl = parseFloat(stripNum($("spendCeiling").value)); if (isFinite(cl)) sp.ceiling = cl;
     }
@@ -331,7 +332,10 @@
     return raw !== "" && Number.isInteger(v) && v >= lo && v <= hi;
   };
 
-  function validate() {
+  // withMc: check the Monte Carlo settings even if Monte Carlo is off. A solver that
+  // searches with it uses them, and switches it on afterwards.
+  function validate(withMc) {
+    const usesMc = withMc || $("runMonteCarlo").checked;
     // RANGES. Every number here reaches the engine as typed, so one outside
     // its meaningful range is refused -- never run, never silently clamped. Run
     // as typed, a negative fee, a negative spending ceiling, a -10% withdrawal
@@ -357,7 +361,7 @@
       ["gkGuard", "Guardrail band", 0, 100, "%", strat === "guyton"],
       ["gkAdjust", "Spending cut/raise", 0, 50, "%", strat === "guyton"],
       ["fixedInflation", "Fixed inflation", 0, 50, "%", $("inflationMode").value === "fixed"],
-      ["mcBlock", "Block length", 1, MAX_STREAK, " years", $("runMonteCarlo").checked && $("mcMethod").value === "block"],
+      ["mcBlock", "Block length", 1, MAX_STREAK, " years", usesMc && $("mcMethod").value === "block"],
     ];
     for (let k = 0; k < RANGES.length; k++) {
       const r = RANGES[k];
@@ -366,7 +370,7 @@
     }
     // Spending amounts. A blank or unreadable spending figure used to run as
     // $0 a year -- which never fails -- so it is asked for instead.
-    if (strat === "percent" || strat === "vpw" || strat === "cape") {
+    if (hasBounds(strat)) {
       if (outOfRange("spendFloor", 0, MAX_PORTFOLIO) || outOfRange("spendCeiling", 0, MAX_PORTFOLIO))
         return "Spending floor and ceiling must be dollar amounts of 0 or more.";
     } else {
@@ -383,8 +387,7 @@
     // A floor above the ceiling is a contradiction: the engine applies the
     // floor first, so the ceiling would silently win every year and the floor
     // would never bind. Refuse to run rather than quietly invert the request.
-    const st = $("strategy").value;
-    if (st === "percent" || st === "vpw" || st === "cape") {
+    if (hasBounds(strat)) {
       const fl = parseFloat(stripNum($("spendFloor").value));
       const cl = parseFloat(stripNum($("spendCeiling").value));
       if (isFinite(fl) && isFinite(cl) && fl > cl)
@@ -392,7 +395,7 @@
     }
     // Same principle for the variable-block bounds: silently swapping them would
     // run a simulation the user did not ask for.
-    if ($("runMonteCarlo").checked && $("mcMethod").value === "varblock") {
+    if (usesMc && $("mcMethod").value === "varblock") {
       const lo = Math.round(num("mcBlockMin", 2)), hi = Math.round(num("mcBlockMax", 8));
       if (!(lo >= 1) || !(hi >= 1) || lo > MAX_STREAK || hi > MAX_STREAK)
         return "Streak lengths must be between 1 and " + MAX_STREAK + " years.";
@@ -746,12 +749,17 @@
   }
 
   // ---------- running ----------
+  // True if it ran. Inputs that validate() refuses leave everything as it was.
   function run(ev, opts) {
     opts = opts || {};
     if (ev) ev.preventDefault();
     const err = validate();
-    if (err) return msg(err, false);
-    if (ev) { $("solveResult").hidden = true; $("gsolveResult").hidden = true; state.solveCheck = null; } // a manual run clears stale solver results
+    if (err) { msg(err, false); return false; }
+    stopJobs();
+    // A solver's answer is for the plan it was found for, so it goes when another plan
+    // runs. (A solver that asks for this run writes its answer afterwards.)
+    state.solveCheck = null;
+    if (ev || opts.solver || resultsAreStale()) { $("solveResult").hidden = true; $("gsolveResult").hidden = true; }
     const params = buildParams();
     const data = effectiveData();
     state.params = params; state.data = data; state.montecarlo = null;
@@ -787,6 +795,7 @@
         " trials over " + Math.round(num("years", 30)) + " years), so it wasn't started " +
         "automatically. Press Run to start it."
       : "", true);
+    return true;
   }
 
   // Variable-block streak bounds. validate() refuses min > max outright rather
@@ -852,19 +861,12 @@
       block: Math.round(num("mcBlock", 5)), blockMin: blockLo(), blockMax: blockHi(),
       seed: Math.round(num("mcSeed", 12345)),
     };
+    const mine = mcRun;
     showProgress(true, 0);
-    const w = getWorker();
-    if (w) {
-      w.postMessage({ type: "montecarlo", params, data, method: opts.method, trials: opts.trials, block: opts.block, blockMin: opts.blockMin, blockMax: opts.blockMax, seed: opts.seed });
-    } else {
-      // No Worker (e.g. opened via file://): run inline on the next tick.
-      setTimeout(() => {
-        try {
-          const s = SWR.mc.run(params, data, Object.assign({}, opts, { onProgress: (v) => showProgress(true, v) }));
-          onMC(s);
-        } catch (e) { showProgress(false); msg("Monte Carlo error: " + e.message, false); }
-      }, 12);
-    }
+    ask({ type: "montecarlo", params, data, method: opts.method, trials: opts.trials, block: opts.block, blockMin: opts.blockMin, blockMax: opts.blockMax, seed: opts.seed }, () => {
+      if (mine !== mcRun) return; // another run has started since
+      onMC(SWR.mc.run(params, data, Object.assign({}, opts, { onProgress: (v) => showProgress(true, v) })));
+    });
   }
   // Results default to the Historical view: when Monte Carlo finishes we only
   // store it and ENABLE its tab -- we don't auto-switch the view, so Historical
@@ -872,25 +874,74 @@
   function onMC(s) {
     state.montecarlo = s; showProgress(false); enableMcTab(true);
     noteSolveShortfall();
-    // A print is waiting on this Monte Carlo pass: build + print now.
-    if (printPending) { printPending = false; if (buildSimReport()) window.print(); }
+    finishPrint();
   }
 
+  // ---------- Monte Carlo jobs ----------
+  // Runs and solvers work in a Worker, which does one job after the other and can't be
+  // interrupted, only replaced. An answer is for the plan it was asked about and no
+  // other, so a new run first ends whatever is still being worked on (stopJobs). It used
+  // to be attached to the plan on screen when it arrived: a $70k plan was printed with
+  // the 95.4% of the $30k plan run before it, instead of its own 29.6%.
+
+  // Gives the Worker a job. `here` does the same job on the page, for when there is no
+  // Worker (e.g. opened via file://) or it fails.
+  function ask(job, here) {
+    const onPage = () => {
+      try { here(); } catch (e) { stopJobs(); msg("Monte Carlo error: " + e.message, false); }
+    };
+    const w = getWorker();
+    if (w) { owed.push(onPage); w.postMessage(job); }
+    else setTimeout(onPage, 12);
+  }
   function getWorker() {
     if (worker || !workerOK) return worker;
     try {
-      worker = new Worker("js/worker.js");
-      worker.onmessage = (e) => {
+      const w = worker = new Worker("js/worker.js");
+      w.onmessage = (e) => {
+        if (w !== worker) return; // replaced since; this answer was already on its way
         const m = e.data;
-        if (m.type === "progress") { showProgress(true, m.value); if (solving) armSolveTimer(); }
-        else if (m.type === "result") onMC(m.summary);
-        else if (m.type === "solveResult") applySolve(m.max);
-        else if (m.type === "gsolveResult") applyGsolve(m.result);
-        else if (m.type === "error") { showProgress(false); printPending = false; if (solving && solveFallback) solveFallback(); else msg("Monte Carlo error: " + m.message, false); }
+        if (m.type === "progress") { showProgress(true, m.value); if (solvePending) armSolveTimer(); return; }
+        const onPage = owed.shift();
+        if (m.type === "result") onMC(m.summary);
+        else if (m.type === "solveResult") applySolve(m.max, takeSolve());
+        else if (m.type === "gsolveResult") applyGsolve(m.result, takeSolve());
+        else if (m.type === "error") onPage();
       };
-      worker.onerror = () => { showProgress(false); printPending = false; workerOK = false; worker = null; };
+      w.onerror = () => { if (w === worker) { workerOK = false; workHere(); } };
     } catch (e) { workerOK = false; worker = null; }
     return worker;
+  }
+  function stopWorker() {
+    if (worker) worker.terminate();
+    worker = null; owed = [];
+  }
+  // The Worker failed or has gone quiet: do what it still owed on the page. Newest
+  // first, because a solver's answer starts a run, which replaces the older one.
+  function workHere() {
+    const jobs = owed.reverse();
+    stopWorker();
+    jobs.forEach((job) => job());
+  }
+  function stopJobs() {
+    mcRun++;
+    if (owed.length) stopWorker(); // the new run needn't wait for the old one either
+    if (solvePending) { takeSolve(); $("gsolveResult").hidden = true; } // it may say "Solving..."
+    printPending = false; clearTimeout(printTimer);
+    showProgress(false);
+  }
+  // The solver that is waiting for its answer: it no longer is.
+  function takeSolve() {
+    const s = solvePending;
+    solvePending = null; clearTimeout(solveTimer);
+    showProgress(false);
+    return s;
+  }
+  // The plan was edited while a solver was still searching, so its answer wouldn't fit.
+  function cancelSolve() {
+    const s = takeSolve();
+    stopWorker();
+    s.say("You changed the plan during the search, so the search was stopped. Start it again to use the new figures.", false);
   }
 
   // Monte Carlo solvers search on the SAME trials the run will use, up to this
@@ -904,37 +955,27 @@
   const SOLVE_TRIALS = 10000, MC_SOLVE_ITERS = 18, MC_GSOLVE_ITERS = 22;
 
   function solve() {
-    if (solving) return; // a solve is already in flight
-    const err = validate();
+    if (solvePending) return; // a solve is already in flight
+    const basis = state.solveBasis;
+    const err = validate(basis === "montecarlo");
     if (err) return msg(err, false);
     const params = buildParams(), data = effectiveData();
     const target = Math.min(1, Math.max(0.01, num("targetSuccess", 100) / 100));
-    solvePending = { target, basis: state.solveBasis };
-    solving = true;
-    if (state.solveBasis === "montecarlo") {
-      const o = {
-        method: $("mcMethod").value, trials: Math.min(SOLVE_TRIALS, clampTrials()),
-        block: Math.round(num("mcBlock", 5)), blockMin: blockLo(), blockMax: blockHi(),
-        seed: Math.round(num("mcSeed", 12345)),
-      };
-      const inline = function () {
-        const runner = (pp, dd) => SWR.mc.run(pp, dd, Object.assign({}, o, { successOnly: true }));
-        applySolve(SWR.core.solveSpending(params, data, target, runner, null, MC_SOLVE_ITERS));
-      };
-      solveFallback = inline;
-      const w = getWorker();
-      if (w) {
-        showProgress(true, 0);
-        msg("Finding max spending (Monte Carlo)…", true);
-        armSolveTimer();
-        w.postMessage({ type: "solve", basis: "montecarlo", params, data, target, iters: MC_SOLVE_ITERS, method: o.method, trials: o.trials, block: o.block, blockMin: o.blockMin, blockMax: o.blockMax, seed: o.seed });
-        return;
-      }
-      inline();
-      return;
-    }
-    solveFallback = null;
-    applySolve(SWR.core.solveSpending(params, data, target));
+    if (basis !== "montecarlo") return applySolve(SWR.core.solveSpending(params, data, target), { target, basis });
+    const o = {
+      method: $("mcMethod").value, trials: Math.min(SOLVE_TRIALS, clampTrials()),
+      block: Math.round(num("mcBlock", 5)), blockMin: blockLo(), blockMax: blockHi(),
+      seed: Math.round(num("mcSeed", 12345)),
+    };
+    const mine = solvePending = { target, basis, key: runInputsKey(), say: msg };
+    showProgress(true, 0);
+    msg("Finding max spending (Monte Carlo)…", true);
+    armSolveTimer();
+    ask({ type: "solve", basis, params, data, target, iters: MC_SOLVE_ITERS, method: o.method, trials: o.trials, block: o.block, blockMin: o.blockMin, blockMax: o.blockMax, seed: o.seed }, () => {
+      if (mine !== solvePending) return; // answered or stopped since
+      const runner = (pp, dd) => SWR.mc.run(pp, dd, Object.assign({}, o, { successOnly: true }));
+      applySolve(SWR.core.solveSpending(params, data, target, runner, null, MC_SOLVE_ITERS), takeSolve());
+    });
   }
 
   // A Monte Carlo solve promises a target; the full re-run is what the reader
@@ -945,7 +986,7 @@
   // comes last (the run is asynchronous in a browser, immediate in the tests).
   function noteSolveShortfall() {
     const c = state.solveCheck, s = state.montecarlo;
-    if (!c || !c.ready || !s) return;
+    if (!c || !s) return;
     state.solveCheck = null;
     if (!(s.successRate < c.target)) return;
     $(c.box).appendChild(el("p", { class: "solve-note",
@@ -955,29 +996,21 @@
         " a little and re-run, or use " + SOLVE_TRIALS.toLocaleString("en-US") + " trials or fewer for an exact match." }));
   }
 
-  function applySolve(max) {
-    if (!solving) return; // already applied (e.g. the inline fallback beat the worker)
-    solving = false;
-    if (solveTimer) { clearTimeout(solveTimer); solveTimer = null; }
-    solveFallback = null;
-    const target = solvePending ? solvePending.target : num("targetSuccess", 100) / 100;
-    const basis = solvePending ? solvePending.basis : "historical";
-    solvePending = null;
-    showProgress(false);
+  // `asked` is what the solver was asked for: its target and basis.
+  function applySolve(max, asked) {
+    const target = asked.target, basis = asked.basis;
     // FLOOR to the $100 grid, never round: the bisection returns the highest
     // VERIFIED-passing spending, and success only falls as spending rises --
     // rounding up (even by $50) can tip a knife-edge cycle and re-run below
     // the promised target. applyGsolve floors for the same reason.
-    const spend = Math.floor(max / 100) * 100;
+    const spend = Math.min(MAX_PORTFOLIO, Math.floor(max / 100) * 100);
     const pctOfPort = (spend / num("initialValue", 1) * 100).toFixed(2);
     $("strategy").value = "constant";
     $("initialSpend").value = spend;
     formatMoneyInput($("initialSpend"));
     syncStrategy(); // after the writeback so the "Initial rate" hint shows the new value
     if (basis === "montecarlo") { $("runMonteCarlo").checked = true; toggleMcOptions(); }
-    msg("", true);
-    state.solveCheck = basis === "montecarlo" ? { target, box: "solveResult", what: "spending" } : null;
-    run(); // re-run with the solved spending (run() leaves the solver result box alone)
+    if (!run(null, { solver: true })) return; // re-run with the solved spending
     // Prominent answer right at the solver so it can't be missed.
     const sr = $("solveResult");
     sr.replaceChildren(
@@ -996,7 +1029,7 @@
             + "not a guarantee; 90–95% is the usual planning range." }));
     }
     sr.hidden = false;
-    if (state.solveCheck) { state.solveCheck.ready = true; noteSolveShortfall(); }
+    if (basis === "montecarlo") { state.solveCheck = { target, box: "solveResult", what: "spending" }; noteSolveShortfall(); }
   }
 
   // ---------- percent-of-portfolio guardrail solver ----------
@@ -1009,8 +1042,9 @@
   }
 
   function gsolve() {
-    if (solving) return; // a solve (either kind) is already in flight
-    const err = validate();
+    if (solvePending) return; // a solve (either kind) is already in flight
+    const basis = state.gsolveBasis;
+    const err = validate(basis === "montecarlo");
     if (err) return msg(err, false);
     if ($("strategy").value !== "percent")
       return gmsg("Switch the withdrawal strategy to “Percentage of portfolio” to solve a guardrail.", false);
@@ -1027,45 +1061,26 @@
 
     const params = buildParams(), data = effectiveData();
     const target = Math.min(1, Math.max(0.01, num("gsolveTarget", 95) / 100));
-    solvePending = { kind: "guard", solveFor: solveFor, target: target, basis: state.gsolveBasis };
-    solving = true;
-    if (state.gsolveBasis === "montecarlo") {
-      const o = {
-        method: $("mcMethod").value, trials: Math.min(SOLVE_TRIALS, clampTrials()),
-        block: Math.round(num("mcBlock", 5)), blockMin: blockLo(), blockMax: blockHi(),
-        seed: Math.round(num("mcSeed", 12345)),
-      };
-      const inline = function () {
-        const runner = (pp, dd) => SWR.mc.run(pp, dd, Object.assign({}, o, { successOnly: true }));
-        applyGsolve(SWR.core.solveGuardrail(params, data, { solveFor: solveFor, target: target, runner: runner, iters: MC_GSOLVE_ITERS }));
-      };
-      solveFallback = inline;
-      const w = getWorker();
-      if (w) {
-        showProgress(true, 0);
-        gmsg("Solving the " + solveFor + " (Monte Carlo)…", true);
-        armSolveTimer();
-        w.postMessage({ type: "gsolve", basis: "montecarlo", params: params, data: data,
-          solveFor: solveFor, target: target, iters: MC_GSOLVE_ITERS, method: o.method, trials: o.trials, block: o.block, blockMin: o.blockMin, blockMax: o.blockMax, seed: o.seed });
-        return;
-      }
-      inline();
-      return;
-    }
-    solveFallback = null;
-    applyGsolve(SWR.core.solveGuardrail(params, data, { solveFor: solveFor, target: target }));
+    if (basis !== "montecarlo") return applyGsolve(SWR.core.solveGuardrail(params, data, { solveFor, target }), { target, basis });
+    const o = {
+      method: $("mcMethod").value, trials: Math.min(SOLVE_TRIALS, clampTrials()),
+      block: Math.round(num("mcBlock", 5)), blockMin: blockLo(), blockMax: blockHi(),
+      seed: Math.round(num("mcSeed", 12345)),
+    };
+    const mine = solvePending = { target, basis, key: runInputsKey(), say: gmsg };
+    showProgress(true, 0);
+    gmsg("Solving the " + solveFor + " (Monte Carlo)…", true);
+    armSolveTimer();
+    ask({ type: "gsolve", basis, params, data,
+      solveFor, target, iters: MC_GSOLVE_ITERS, method: o.method, trials: o.trials, block: o.block, blockMin: o.blockMin, blockMax: o.blockMax, seed: o.seed }, () => {
+      if (mine !== solvePending) return; // answered or stopped since
+      const runner = (pp, dd) => SWR.mc.run(pp, dd, Object.assign({}, o, { successOnly: true }));
+      applyGsolve(SWR.core.solveGuardrail(params, data, { solveFor, target, runner, iters: MC_GSOLVE_ITERS }), takeSolve());
+    });
   }
 
-  function applyGsolve(result) {
-    if (!solving) return; // already applied (inline fallback beat the worker)
-    solving = false;
-    if (solveTimer) { clearTimeout(solveTimer); solveTimer = null; }
-    solveFallback = null;
-    const pend = solvePending || {};
-    solvePending = null;
-    showProgress(false);
-    const target = pend.target != null ? pend.target : num("gsolveTarget", 95) / 100;
-    const basis = pend.basis === "montecarlo" ? "montecarlo" : "historical";
+  function applyGsolve(result, asked) {
+    const target = asked.target, basis = asked.basis;
     const basisLabel = basis === "montecarlo" ? "Monte Carlo" : "historical";
     const tgt = (target * 100).toFixed(0);
     const box = $("gsolveResult");
@@ -1089,7 +1104,10 @@
         $("spendCeiling").value = "";
         lead = "No ceiling needed — even uncapped, your floor keeps ≥" + tgt + "% " + basisLabel + " success.";
       } else {
-        value = Math.floor(result.value / 100) * 100;
+        // Never below the floor, which rounding down could do (floor $45,050, ceiling
+        // $45,080): the run would be refused. At the floor itself the plan holds; the
+        // search starts by checking that.
+        value = Math.max(num("spendFloor", 0), Math.floor(result.value / 100) * 100);
         $("spendCeiling").value = value;
         formatMoneyInput($("spendCeiling"));
         lead = "Highest spending ceiling for ≥" + tgt + "% " + basisLabel + " success:";
@@ -1103,9 +1121,7 @@
         : "Highest safe spending floor for ≥" + tgt + "% " + basisLabel + " success:";
     }
     syncStrategy();
-    state.solveCheck = basis === "montecarlo" && value != null
-      ? { target, box: "gsolveResult", what: "the " + result.solveFor } : null;
-    run(); // re-run with the percentage strategy + the solved guardrail
+    if (!run(null, { solver: true })) return; // re-run with the percentage strategy + the solved guardrail
     const nodes = [document.createTextNode(lead + " ")];
     if (value != null) {
       nodes.push(el("strong", { text: money(value) + " / yr" }));
@@ -1115,7 +1131,10 @@
     }
     box.replaceChildren.apply(box, nodes);
     box.hidden = false;
-    if (state.solveCheck) { state.solveCheck.ready = true; noteSolveShortfall(); }
+    if (basis === "montecarlo" && value != null) {
+      state.solveCheck = { target, box: "gsolveResult", what: "the " + result.solveFor };
+      noteSolveShortfall();
+    }
   }
 
   // ---------- rendering ----------
@@ -1550,6 +1569,9 @@
       const rows = [];
       if (c.startYear != null) rows.push(kv("Retired in", String(c.startYear)));
       rows.push(kv("Outcome", c.success ? "Survived" : "Failed yr " + (c.failedYear + 1), c.success ? "ok" : "no"));
+      // VPW ends at $0 every time: what sets these cases apart is what they paid out.
+      if (VARIABLE_SPENDING.indexOf(s.spending.strategy) >= 0 && c.meanSpend != null)
+        rows.push(kv("Average spending (real)", money(c.meanSpend)));
       rows.push(kv("End (real)", money(c.endValueReal)));
       rows.push(kv("End (nominal)", money(c.endValue)));
       return block(label, rows);
@@ -1568,7 +1590,7 @@
     }
     if (s.startYears && s.startYears.first < 1928) {
       blocks.push(noteBlock("About 1871–1927 data",
-        "Cycles starting before 1928 use returns reconstructed from Robert Shiller's annual data (stocks, bonds and inflation only). 1928 onward uses Damodaran's exact annual totals and FRED CPI."));
+        "Cycles starting before 1928 use returns reconstructed from Robert Shiller's annual data (stocks, bonds and inflation only). 1928 onward uses Damodaran's exact annual totals and BLS CPI-U inflation."));
     }
     $("detailBody").replaceChildren.apply($("detailBody"), blocks);
 
@@ -1838,7 +1860,10 @@
     return JSON.stringify(o);
   }
   const resultsAreStale = () => state.runKey != null && runInputsKey() !== state.runKey;
-  function syncStale() { $("staleNote").hidden = !resultsAreStale(); }
+  function syncStale() {
+    $("staleNote").hidden = !resultsAreStale();
+    if (solvePending && runInputsKey() !== solvePending.key) cancelSolve();
+  }
   // The share link for the run on screen: the run's own inputs, plus the live
   // mortality settings (whose chart is always current).
   function runShareUrl() {
@@ -1945,10 +1970,12 @@
     else if (st === "cape") t = "CAPE-based: " + num("capeA", 1.75) + "% + " + num("capeB", 0.5) + " × 1/CAPE (current CAPE " + (currentCape() > 0 ? currentCape().toFixed(1) : "n/a") + ")";
     else if (st === "guyton") t = "Guyton-Klinger from " + fmtExact(num("initialSpend", 0)) + "/yr, " + num("gkGuard", 20) + "% guardrails, " + num("gkAdjust", 10) + "% cut/raise";
     else t = "Constant (inflation-adjusted): " + fmtExact(num("initialSpend", 0)) + "/yr";
-    const fl = parseFloat(stripNum($("spendFloor").value));
-    const cl = parseFloat(stripNum($("spendCeiling").value));
-    if (isFinite(fl)) t += "; floor " + fmtExact(fl);
-    if (isFinite(cl)) t += "; ceiling " + fmtExact(cl);
+    if (hasBounds(st)) {
+      const fl = parseFloat(stripNum($("spendFloor").value));
+      const cl = parseFloat(stripNum($("spendCeiling").value));
+      if (isFinite(fl)) t += "; floor " + fmtExact(fl);
+      if (isFinite(cl)) t += "; ceiling " + fmtExact(cl);
+    }
     return t;
   }
   // Income rows state their source, because that decides the tax and whether
@@ -2237,17 +2264,21 @@
   // (with a 15s fallback that prints the historical results alone).
   function printReport() {
     if (state.view !== "main") { if (buildReport()) window.print(); return; }
-    const err = validate();
-    if (err) return msg(err, false);
-    run(); // fresh results for the current inputs
+    if (!run()) return; // fresh results for the current inputs
     if ($("runMonteCarlo").checked && !state.montecarlo) {
       printPending = true;
-      setTimeout(() => { if (printPending) { printPending = false; if (buildSimReport()) window.print(); } }, 15000);
+      printTimer = setTimeout(finishPrint, 15000);
     } else if (buildSimReport()) {
       window.print();
     } else {
       msg("Run a simulation first — there are no results to report.", false);
     }
+  }
+
+  function finishPrint() {
+    if (!printPending) return;
+    printPending = false; clearTimeout(printTimer);
+    if (buildSimReport()) window.print();
   }
 
   // ---------- data health ----------
@@ -2414,6 +2445,12 @@
         $("gsolveBasis").querySelectorAll("button").forEach((x) => x.classList.toggle("seg-on", x === b));
       }));
     $("resetBtn").addEventListener("click", () => { history.replaceState(null, "", location.pathname); location.reload(); });
+    // A share link opened in a tab that already shows this page changes only what
+    // follows the "#", so the browser loads nothing and the old plan stayed on screen
+    // under the new link. Load the page afresh, as a new tab does: a link leaves out
+    // every field that is at its default, and the form would keep its own values there.
+    // (The page's own updates of the link don't fire this event.)
+    window.addEventListener("hashchange", () => location.reload());
     $("shareBtn").addEventListener("click", () => {
       updateHash();
       if (navigator.clipboard) navigator.clipboard.writeText(location.href).then(

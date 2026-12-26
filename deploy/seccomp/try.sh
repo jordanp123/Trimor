@@ -19,15 +19,18 @@ SUBPATH="${SUBPATH:-webswr}"
 # The same settings as the real containers (tests/deploy_parity.py compares them),
 # except for the private range of user IDs: the account may not have room for two
 # more of those.
-SAFE=(--read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges)
+SAFE=(--workdir=/ --read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges)
 # The nightly job's own check of the site, word for word, so that what passes here
 # passes there. It fetches the site from a container that has the tunnel's filter.
-eval "$(sed -n '/^site_answers() {$/,/^}$/p' "$HERE/../bin/webswr-update.sh")"
+# With it comes plain_text, which keeps a container's messages from acting on the
+# terminal.
+eval "$(sed -n -e '/^plain_text() {$/,/^}$/p' -e '/^site_answers() {$/,/^}$/p' "$HERE/../bin/webswr-update.sh")"
 CHECK_LIMITS=(--read-only-tmpfs=false --security-opt "seccomp=$HERE/tunnel.json")
 
 fails=0
 ok()  { echo "  ok: $1"; }
-bad() { echo "  FAIL: $1"; fails=$((fails + 1)); }
+bad() { echo "  FAIL: $1" | plain_text; fails=$((fails + 1)); }
+logs() { podman logs "$@" 2>&1 | plain_text; }
 remove() { podman rm -f -t 10 webswr-try-site webswr-try-tunnel >/dev/null 2>&1; }
 running() { [ "$(podman inspect -f '{{.State.Status}}' "$1" 2>/dev/null)" = running ]; }
 # The copies log to a file: reading the system journal can take extra rights.
@@ -57,7 +60,7 @@ sleep 3
 address="$(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' webswr-try-site 2>/dev/null)"
 if ! running webswr-try-site || [ -z "$address" ]; then
   bad "nginx doesn't start; its last messages:"
-  podman logs --tail 15 webswr-try-site 2>&1 | sed 's/^/        /'
+  logs --tail 15 webswr-try-site | sed 's/^/        /'
 else
   if said="$(site_answers podman webswr-try-site 2>&1)"; then ok "it starts, and the nightly job's check gets an answer"
   else bad "it starts, but the nightly job's check fails: $said"; fi
@@ -82,7 +85,7 @@ else
   code='nginx -g "daemon off; pcre_jit on;" >/dev/null 2>&1 & sleep 2
     case "$(cat /proc/$!/maps)" in *" rwxp "*) echo yes ;; *nginx*) echo no ;; *) echo "nginx stopped" ;; esac'
   before="$(plain sh -c "$code" 2>&1)"; after="$(limited sh -c "$code" 2>&1)"
-  if [ "$before" != yes ]; then echo "  --: can't tell here whether memory can be writable and runnable at once ($before)"
+  if [ "$before" != yes ]; then echo "  --: can't tell here whether memory can be writable and runnable at once ($before)" | plain_text
   elif [ "$after" = no ]; then ok "no memory is writable and runnable at once (Podman's own filter allows that)"
   else bad "memory can still be writable and runnable at once ($after)"; fi
   # /dev/null knows no such command. What matters is who says so: device or filter.
@@ -108,10 +111,10 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
 done
 # If the filter were in the way of UDP, cloudflared would quietly use the slower
 # HTTP/2 instead. That must not pass for success, so compare with the live one.
-protocols() { podman logs "$1" 2>&1 | sed -n 's/.*Registered tunnel connection.*protocol=\([a-z0-9]*\).*/\1/p' | sort -u | tr '\n' ' '; }
+protocols() { logs "$1" | sed -n 's/.*Registered tunnel connection.*protocol=\([a-z0-9]*\).*/\1/p' | sort -u | tr '\n' ' '; }
 if [ "$connected" = no ]; then
   bad "cloudflared doesn't connect; its last messages:"
-  podman logs --tail 15 webswr-try-tunnel 2>&1 | sed 's/^/        /'
+  logs --tail 15 webswr-try-tunnel | sed 's/^/        /'
 else
   sleep 10   # all four connections, and a moment to fall over
   mine="$(protocols webswr-try-tunnel)"
@@ -126,9 +129,9 @@ fi
 # What the filters refused that a program did ask for, and errors that the live tunnel
 # doesn't report (times and numbers left out). Harmless if all is ok above.
 for name in webswr-try-site webswr-try-tunnel; do
-  podman logs "$name" 2>&1 | grep -i 'not implemented' | sort -u | head -5 | sed "s/^/  note, from $name: /"
+  logs "$name" | grep -i 'not implemented' | sort -u | head -5 | sed "s/^/  note, from $name: /"
 done
-errors() { podman logs "$1" 2>&1 | sed -nE 's/^[^ ]+ (ERR|FTL) //p' | sed -E 's/[0-9a-f-]{8,}|[0-9]+/#/g' | sort -u; }
+errors() { logs "$1" | sed -nE 's/^[^ ]+ (ERR|FTL) //p' | sed -E 's/[0-9a-f-]{8,}|[0-9]+/#/g' | sort -u; }
 if [ -n "${live:-}" ]; then   # its log can be read
   comm -23 <(errors webswr-try-tunnel) <(errors "$live_id") | head -5 | sed 's/^/  note, only in the copy of the tunnel: /'
 fi

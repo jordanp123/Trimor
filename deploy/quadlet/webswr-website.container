@@ -20,6 +20,9 @@ NetworkAlias=website
 # --- hardening (1:1 with the compose service) ---
 User=17001
 Group=17001
+# Set here, not left to the image: Podman creates an image's working folder if it is
+# missing, and until 5.7.1 a bad image could name one outside the container.
+WorkingDir=/
 ReadOnly=true
 # Unless told not to, Podman adds writable folders to a read-only container (/tmp,
 # /var/tmp, /run, /dev, /dev/shm), and a file dropped in the first three can be run

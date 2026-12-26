@@ -7,7 +7,8 @@
 # that worked; the log then ends in ABORTED, never in OK; and nothing is thrown away
 # before the containers have proved themselves. The podman script is put in place by
 # the real install.sh, so this also checks that every unit finds its filter file, and
-# that a new filter waits there until the script can check it.
+# that a new filter waits there until the script can check it. Whatever an image does or
+# prints, a check comes to an end, and the log stays readable and speaks for itself.
 #
 # What it can't prove: that the real podman and docker behave like the stand-ins.
 # Those refuse any command they don't know, so a new one has to be added here.
@@ -23,6 +24,7 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 unset SSH_AUTH_SOCK WEBSWR_BASE XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 : > "$GIT_CONFIG_GLOBAL"
+if [ "$(uname)" = Darwin ]; then UTF8=UTF-8; else UTF8=C.UTF-8; fi
 mkdir -p "$T/bin" "$T/up/tools" "$T/up/js" "$T/up/data" "$T/up/css" "$T/up/tests"
 
 # ---- stand-ins ----------------------------------------------------------------
@@ -31,11 +33,14 @@ mkdir -p "$T/bin" "$T/up/tools" "$T/up/js" "$T/up/data" "$T/up/css" "$T/up/tests
 #   names/NAME     which image a name points at
 #   images/ID      how that image behaves: ok, late (works after 30 s), nostart,
 #                  dies (after 7 s), loops (restarts every 4 s), mute (runs but
-#                  doesn't work), blind (the check can't be run)
+#                  doesn't work), blind (the check can't be run), hangs (the check
+#                  never ends), forges (doesn't work, and prints what isn't true),
+#                  chatty (prints the same, but does work)
 #   parts/PART     "CONTAINER IMAGE STARTED" of what is running
 #   filters/PART   the first line of the filter it was started with. In a real filter
 #                  that is "{". One of the words above breaks the container that way.
 #   crashed/PART   systemd won't start it again until reset-failed
+#   checks/NAME    a container that checks the site, for as long as it exists
 #   calls, odd     every command; every command no stand-in knows
 cat > "$T/bin/lib" <<'SH'
 # Built-ins wherever possible: these run a few thousand times.
@@ -56,7 +61,7 @@ filter_file() { # PART -> sets f, the file its filter is read from
 }
 behaviour() { # PART -> sets behaves: what its image does, unless its filter breaks it
   read -r behaves < "$W/images/$id"; read -r filter < "$W/filters/$1"
-  case "$filter" in late|nostart|dies|loops|mute|blind) behaves=$filter ;; esac
+  case "$filter" in late|nostart|dies|loops|mute|blind|hangs|forges|chatty) behaves=$filter ;; esac
 }
 start() { # PART NAME
   image "$2" || { echo "Error: $2: image not known" >&2; return 125; }
@@ -91,24 +96,40 @@ inspect() { # FORMAT CONTAINER
     *) odd "inspect -f $1" ;;
   esac
 }
+forgery() { # PART -- what a hostile image might print, to fool whoever reads the log
+  printf '\033[2J\033[1;1H\r\n%s: running and working\n=== OK 2026-01-01T00:00:00Z ===\n\233' "$1"
+  head -c 300000 /dev/zero | tr '\0' x
+}
+messages() { # PART -- the latest messages of a container
+  if look "$1" && [ "$behaves" = forges ]; then forgery "$1"; else echo "(latest messages of $1)"; fi
+}
 answer() { # what the check finds out about the part that was looked at last
   case "$behaves" in
+    hangs) # Until something ends it, and that can't be this program itself.
+      [ -n "${LIMIT:-}" ] || odd "a check without a time limit"
+      echo $(( now + LIMIT )) > "$W/clock"; kill -9 $$ ;;
+    # An engine that can't pass everything on fails, whatever the container did.
+    forges) forgery "$part" || exit 125; exit 1 ;;
+    chatty) forgery "$part" || exit 125 ;;
     blind) echo "executable file not found in \$PATH"; exit 127 ;;
     mute) echo "no answer"; exit 1 ;;
     late) [ "$age" -ge 30 ] || { echo "not yet"; exit 1; } ;;
   esac
 }
 probe_site() { # PART, then the arguments of `run`
-  look "$1" || { echo "container is not running"; exit 1; }
+  part=$1; look "$1" || { echo "container is not running"; exit 1; }
   shift
+  name=${3:-}; case "$name" in webswr-check-[0-9]*-[0-9]*) ;; *) odd "run $*" ;; esac
   filter_file cloudflare; limits="--security-opt seccomp=$f"
   [ "$me" = docker ] || limits="--read-only-tmpfs=false $limits"
-  [ "$*" = "--rm --network webswr-backend --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges $limits --memory 64m --pids-limit 64 --entrypoint wget $id -q -T 5 -O /dev/null http://10.89.0.5:8080/webswr/" ] || odd "run $*"
+  [ "$*" = "--rm --name $name --network webswr-backend --user 65534:65534 --workdir / --read-only --cap-drop ALL --security-opt no-new-privileges $limits --memory 64m --pids-limit 64 --entrypoint wget $id -q -T 5 -O /dev/null http://10.89.0.5:8080/webswr/" ] || odd "run $*"
   [ -s "$f" ] || { echo "Error: opening seccomp profile $f failed"; exit 125; }
+  [ ! -e "$W/checks/$name" ] || { echo "Error: the container name $name is already in use"; exit 125; }
+  : > "$W/checks/$name"; trap 'rm -f "$W/checks/$name"' EXIT   # stays if this is killed
   answer
 }
 probe_tunnel() { # PART, then the arguments of `exec`
-  look "$1" || { echo "container is not running"; exit 1; }
+  part=$1; look "$1" || { echo "container is not running"; exit 1; }
   shift
   [ "$*" = "$cid cloudflared tunnel --metrics 127.0.0.1:20241 ready" ] || odd "exec $*"
   answer
@@ -148,6 +169,7 @@ case "$*" in
   "ps -q --no-trunc --filter label=PODMAN_SYSTEMD_UNIT="*) look "${5#label=PODMAN_SYSTEMD_UNIT=}" && echo "$cid"; exit 0 ;;
   "inspect -f "*) inspect "$3" "$4" ;;
   "run "*) shift; probe_site webswr-website.service "$@" ;;
+  "rm -f webswr-check-"*) rm -f "$W/checks/$3" ;;
   "exec "*) shift; probe_tunnel webswr-cloudflared.service "$@" ;;
   "images --format "*) grep . "$W"/names/* | sed 's/.*names.//' ;;
   "system prune -f -a") prune ;;
@@ -164,7 +186,7 @@ case "$*" in
     look "$3" || :   # let it crash first, if its time has come
     [ ! -f "$W/crashed/$3" ] || { echo "$3: Start request repeated too quickly." >&2; exit 1; }
     case "$3" in *website*) start "$3" localhost/webswr-website:latest ;; *) start "$3" docker.io/cloudflare/cloudflared:latest ;; esac ;;
-  "--user --no-pager --lines=20 status "*) echo "(latest messages of $5)"; exit 3 ;;
+  "--user --no-pager --lines=20 status "*) messages "$5"; exit 3 ;;
   *) odd "$@" ;;
 esac
 SH
@@ -179,13 +201,14 @@ case "$*" in
   "compose build --pull") [ ! -f "$W/build-fails" ] || { echo "failed to solve" >&2; exit 1; }; point webswr-website site-new ;;
   "compose up -d --force-recreate "*) start "$5" "$(name "$5")" ;;
   "compose ps -q "*) look "$4" && echo "$cid"; exit 0 ;;
-  "compose logs --no-color --tail 20 "*) echo "(latest messages of $6)" ;;
+  "compose logs --no-color --tail 20 "*) messages "$6" ;;
   "compose images") grep . "$W"/names/* | sed 's/.*names.//' ;;
   "inspect -f {{.Image}} WebSWR") look website && echo "$id" || { echo "no such object" >&2; exit 1; } ;;
   "inspect -f {{.Image}} cloudflared-tunnel-WebSWR") look cloudflare_tunnel && echo "$id" || { echo "no such object" >&2; exit 1; } ;;
   "inspect -f "*) inspect "$3" "$4" ;;
   "tag "*) image "$2" || { echo "No such image: $2" >&2; exit 1; }; point "$3" "$id" ;;
   "run "*) shift; probe_site website "$@" ;;
+  "rm -f webswr-check-"*) rm -f "$W/checks/$3" ;;
   "exec "*) shift; probe_tunnel cloudflare_tunnel "$@" ;;
   "pull --quiet $base") : > "$W/base"; echo "$base" ;;
   "image inspect "*) base_built "$3" ;;
@@ -194,6 +217,13 @@ case "$*" in
 esac
 SH
 printf '#!/bin/sh\nread -r now < "$W/clock"; echo $(( now + $1 )) > "$W/clock"\n' > "$T/bin/sleep"
+# No check here takes any time, so this one only says that there is a limit.
+cat > "$T/bin/timeout" <<'SH'
+#!/bin/sh
+[ "$1 $2 $3" = "-s KILL 30" ] || { echo "timeout $*" >> "$W/odd"; exit 125; }
+shift 3
+LIMIT=30 exec "$@"
+SH
 printf '#!/bin/sh\nwhile case "$1" in --*) true;; *) false;; esac; do shift; done\nexec "$@"\n' > "$T/bin/setpriv"
 for c in chown pkill; do printf '#!/bin/sh\necho "%s $*" >> "$W/calls"\n' "$c" > "$T/bin/$c"; done
 chmod +x "$T"/bin/*
@@ -232,7 +262,7 @@ ok()  { echo "  ok: $1"; }
 bad() { echo "  FAIL: $1"; fails=$((fails + 1)); }
 
 echo "  -- install.sh"
-world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed" "$1/filters"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
+world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed" "$1/filters" "$1/checks"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
 world "$T/install"
 install_in() { W="$T/install" HOME="$1" PATH="$T/bin:$PATH" bash "$1/webswr/Trimor/deploy/install.sh" --yes > "$T/install/out" 2>&1; }
 if install_in "$H"; then
@@ -259,6 +289,35 @@ if install_in "$T/again" && ! ls "$C"/*.new >/dev/null 2>&1 && ! grep -q waiting
   ok "nothing is left waiting once the filter in use is the new one"
 else bad "install.sh without a new filter leaves: $(ls "$C")"; fi
 [ ! -s "$T/install/odd" ] || bad "install.sh ran a command the stand-ins don't know: $(cat "$T/install/odd")"
+
+# ---- the time limit, for real ---------------------------------------------------
+# The check itself, with 1 second instead of 30 and the real `timeout`, on an engine
+# whose container never ends and doesn't listen when asked to.
+echo "  -- a check that never ends"
+mkdir -p "$T/slow"
+cat > "$T/slow/engine" <<'SH'
+#!/bin/sh
+echo "$*" >> "${0%/*}/calls"
+case "$1" in
+  inspect) case "$3" in *Networks*) echo "net 10.0.0.1" ;; *) echo image ;; esac ;;
+  run) trap '' HUP INT TERM; echo "so far"; while :; do /bin/sleep 1; done ;;
+esac
+SH
+chmod +x "$T/slow/engine"
+if ! command -v timeout >/dev/null; then echo "  --: this computer has no timeout command, so that can't be tried"; else
+  check="$(sed -n '/^site_answers() {$/,/^}$/p' "$ROOT/update.sh")"
+  SECONDS=0
+  said=$(SUBPATH=x /bin/bash -c 'CHECK_LIMITS=(--none); eval "$1"; site_answers "$2" site; echo "code $?"' - \
+    "${check/-s KILL 30/-s KILL 1}" "$T/slow/engine" 2>/dev/null)
+  name=$(sed -n 's/^run --rm --name \([^ ]*\) .*/\1/p' "$T/slow/calls")
+  case "$SECONDS $said" in
+    [0-8]" so far
+code 124"|[0-8]" so far
+code 137") if [ -n "$name" ] && [ "$(tail -1 "$T/slow/calls")" = "rm -f $name" ]; then ok "it is cut off, and its container removed"
+      else bad "the container stays: $(tail -1 "$T/slow/calls")"; fi ;;
+    *) bad "after $SECONDS seconds: $said" ;;
+  esac
+fi
 
 # ---- scenarios ------------------------------------------------------------------
 # scenario NUMBER ENGINE "LABEL" SITE-NEW SITE-OLD TUNNEL-NEW TUNNEL-OLD \
@@ -310,7 +369,12 @@ scenario() {
   esac
   echo 1000 > "$W/clock"   # what is running now has been for a while
 
-  PATH="$T/bin:$PATH" /bin/bash "$script" > "$W/out" 2>&1; rc=$?
+  # Podman's script is started the way systemd does it: in UTF-8, where some tools refuse
+  # bytes that are not text, and without the signal that ends a program when nobody reads
+  # what it writes. Docker's is started the way cron does it.
+  ( unset LANG LC_CTYPE; export LC_ALL=C
+    if [ "$engine" = podman ]; then trap '' PIPE; unset LC_ALL; export LC_CTYPE="$UTF8"; fi
+    PATH="$T/bin:$PATH" exec /bin/bash "$script" ) > "$W/out" 2>&1; rc=$?
   log="$HOME/webswr/update.log"
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # the log is written by a separate `tee`
     last=$(tail -1 "$log" 2>/dev/null); case "$last" in "=== OK"*|"=== ABORTED"*) break ;; esac; sleep 0.1
@@ -369,14 +433,20 @@ scenario() {
     ok) want=2 ;; warning) want=1 ;;
     *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"fetch leaves"*|"the tunnel's older"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
   esac
-  got=$(grep -c ": running and working" "$log")
+  got=$(grep -c "^[a-z_.-]*: running and working$" "$log")
   [ -z "$want" ] || [ "$got" -eq "$want" ] || problem="$problem; $got parts are called working, not $want"
   # "=== ABORTED" belongs at the end of the log, not inside another message.
   [ "$(grep -c "ABORTED" "$log")" -le 1 ] || problem="$problem; ABORTED is logged more than once"
+  # Whatever a container prints: it can't pass for a line of the job's own, act on the
+  # terminal that shows the log, or fill it.
+  [ "$(grep -c '^=== ' "$log")" -eq 2 ] || problem="$problem; more lines than the first and the last look like those"
+  ! LC_ALL=C grep -q '[^[:print:][:blank:]]' "$log" || problem="$problem; control characters in the log"
+  [ "$(wc -c < "$log")" -lt 20000 ] || problem="$problem; the log is $(wc -c < "$log") bytes long"
+  [ -z "$(ls "$W/checks")" ] || problem="$problem; a container that checks the site is left behind"
   [ ! -s "$W/odd" ] || problem="$problem; unknown command: $(head -1 "$W/odd")"
   if [ -z "$problem" ]; then echo "  ok: $engine: $label"; return 0; fi
   echo "  FAIL: $engine: $label$problem"
-  sed 's/^/        | /' "$log" | tail -25
+  tail -25 "$log" | cut -c1-300 | LC_ALL=C tr -d '\000-\010\013-\037\177-\377' | sed 's/^/        | /'
   return 1
 }
 
@@ -399,11 +469,14 @@ running=0
 run_all <<'TABLE'
 both new images work|ok|ok|ok|ok|ok|site-new|tunnel-new|running and working
 both need half a minute|late|ok|late|ok|ok|site-new|tunnel-new|
+both work, and print a lot|chatty|ok|chatty|ok|ok|site-new|tunnel-new|running and working
 very first run|ok|-|ok|-|ok|site-new|tunnel-new|deployed commit
 the site doesn't start|nostart|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
 the site dies after a few seconds|dies|ok|ok|ok|aborted|site-old|tunnel-old|web.* is not running
 the site keeps restarting|loops|ok|ok|ok|aborted|site-old|tunnel-old|web.* keeps restarting
 the site runs but doesn't answer|mute|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: no answer
+the site's check never ends|hangs|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: the check was cut off
+the site forges the log|forges|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: .*=== OK 2026-01-01
 the site's older image doesn't answer either|mute|mute|ok|ok|aborted|site-old|tunnel-old|on the earlier image either, so that is not the cause
 the site fails on the very first run|mute|-|ok|-|aborted|site-new|none|no earlier image to go back to
 the site fails again after a reboot|mute|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
@@ -411,6 +484,8 @@ the tunnel doesn't start|ok|ok|nostart|ok|aborted|site-new|tunnel-old|the site i
 the tunnel dies after a few seconds|ok|ok|dies|ok|aborted|site-new|tunnel-old|deployed commit
 the tunnel keeps restarting|ok|ok|loops|ok|aborted|site-new|tunnel-old|cloudflare.* keeps restarting
 the tunnel never reaches Cloudflare|ok|ok|mute|ok|aborted|site-new|tunnel-old|running again on the last image that worked
+the tunnel's check never ends|ok|ok|hangs|ok|aborted|site-new|tunnel-old|running but does not work: the check was cut off
+the tunnel forges the log|ok|ok|forges|ok|aborted|site-new|tunnel-old|^  . .*cloudflare.*: running and working$
 the tunnel fails on the very first run|ok|-|mute|-|aborted|site-new|tunnel-new|no earlier image to go back to
 the tunnel's older image doesn't connect either|ok|ok|mute|mute|aborted|site-new|tunnel-old|on the earlier image either, so that is not the cause
 the site can't be checked|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: web.*could not be checked

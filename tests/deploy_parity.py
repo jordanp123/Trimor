@@ -113,6 +113,13 @@ for label, cblock, qpairs, uid_default in (
           and val(qpairs, "SeccompProfile") == ["%%h/.config/webswr/seccomp-%s.json" % kind]
           and os.path.isfile(os.path.join(ROOT, "deploy", "seccomp", kind + ".json")),
           "%s: its own system-call filter in both (deploy/seccomp/%s.json)" % (label, kind))
+    # Left to the image, a bad one could have its working folder made outside the
+    # container (Podman before 5.7.1).
+    check("\n    working_dir: /\n" in cblock and val(qpairs, "WorkingDir") == ["/"],
+          "%s: its working folder is set in both, not left to the image" % label)
+    # `podman auto-update` would swap an image without the nightly job's checks.
+    check(not val(qpairs, "AutoUpdate") and "autoupdate" not in " ".join(val(qpairs, "Label")).lower(),
+          "%s: only the nightly job changes its image" % label)
     check(val(qpairs, "ReadOnlyTmpfs") == ["false"],
           "%s: podman adds no writable folders of its own" % label)
     # compose carries the UID as a ${VAR:-default}; the quadlet as a literal
@@ -287,9 +294,10 @@ def shared(sh, name):
 for name in ("log file", "base-image age check", "going live"):
     check(shared(d_sh, name) and shared(d_sh, name) == shared(p_sh, name),
           "both scripts carry the \"%s\" block, byte-identical" % name)
-check(all(re.search(r'^# <<< log file[^\n]*\nexec > >\(tee -a "\$LOG"\) 2>&1\necho "=== update run started ', sh, re.M)
+check(all(re.search(r'^# <<< log file[^\n]*\n(#[^\n]*\n)*exec > >\(trap \'\' INT TERM; plain_text \| tee -a "\$LOG"\) 2>&1\n'
+                    r'echo "=== update run started ', sh, re.M)
           for sh in (d_sh, p_sh)),
-      "both scripts write to that log from the start line on")
+      "both scripts write to that log from the start line on, as plain text")
 
 # Podman's containers read their filters from here. They have to be in place
 # before a unit that names them, or a restart in between would fail. (That a filter in
@@ -322,17 +330,20 @@ for label, qpairs, kind in (("website", site_q, "nginx"), ("tunnel", tun_q, "tun
     gone = [w.strip() for w in want if w not in run]
     check(run and not gone and run.count("--tmpfs") == len(val(qpairs, "Tmpfs")) and '"${SAFE[@]}"' in run,
           "%s: try.sh starts its copy like the real one%s" % (label, " (missing: %s)" % gone if gone else ""))
-check("\nSAFE=(--read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges) \n" in trial,
+check("\nSAFE=(--workdir=/ --read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges) \n" in trial,
       "try.sh's copies are as restricted as the real containers")
-# It borrows the nightly job's check of the site, by cutting it out of that script.
-# Do the cutting here too, and compare the limits that go with it.
+# It borrows the nightly job's check of the site, by cutting it out of that script, and
+# the function that turns a container's messages into plain text. Do the cutting here
+# too, and compare the limits that go with it.
 cut = re.search(r"^eval .*$", read("deploy", "seccomp", "try.sh"), re.M)
-borrowed = subprocess.run(["bash", "-c", 'HERE="$1"; %s; declare -f site_answers' % (cut.group(0) if cut else "false"),
+borrowed = subprocess.run(["bash", "-c", 'HERE="$1"; %s; declare -f site_answers; printf "a\\033[2Jb\\n" | plain_text' % (cut.group(0) if cut else "false"),
                            "-", os.path.join(ROOT, "deploy", "seccomp")], stdout=subprocess.PIPE).stdout.decode()
 limits = [re.findall(r"^CHECK_LIMITS=\((.*?)\)", sh, re.M) for sh in (read("deploy", "seccomp", "try.sh"), p_sh)]
-check(' run --rm --network ' in borrowed and len(limits[1]) == 1
+check(' run --rm --name "$name" --network ' in borrowed and len(limits[1]) == 1
       and [x.replace("$HERE/tunnel.json", "$TUNNEL_FILTER") for x in limits[0]] == limits[1],
       "try.sh asks for the site the way the nightly job does")
+check(borrowed.endswith("\na[2Jb\n") and trial.count("podman logs") == 1 and "\nlogs() { podman logs \"$@\" 2>&1 | plain_text; } \n" in trial,
+      "try.sh shows a container's messages as plain text")
 
 # The webroot is rebuilt from the same list, and the same fetch outputs return.
 d_rm = re.search(r"rm -rf (css [^\n]+)", d_sh).group(1)

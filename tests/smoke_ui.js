@@ -221,6 +221,31 @@ A(solvedFloor !== "" && unc(solvedFloor) > 0 && unc(solvedFloor) <= 60000,
 A(document.getElementById("gsolveResult").hidden === false &&
   document.getElementById("gsolveResult").children.length > 0, "guardrail result box shown with content");
 A(document.getElementById("strategy").value === "percent", "guardrail solve kept the percentage strategy");
+// A ceiling is rounded down to $100, but never below the floor: the page refuses to run
+// that, and the solver's box said it had run all the same.
+(function () {
+  var g = function (id) { return document.getElementById(id); };
+  var said = function () { return g("gsolveResult").children.map(function (c) { return c.textContent; }).join(""); };
+  var solveCeiling = function (floor) { g("spendFloor").value = String(floor); g("spendCeiling").value = ""; fire(g("gsolveBtn"), "click"); };
+  var real = SWR.core.solveGuardrail, asked;
+  SWR.core.solveGuardrail = function (p) { asked = p; return { feasible: true, solveFor: "ceiling", value: 40080 }; };
+  solveCeiling(40050);
+  A(unc(g("spendCeiling").value) === 40050 && g("formMsg").textContent === "" && /applied above and re-ran/.test(said()) && !SWR.ui.__stale(),
+    "floor $40,050, ceiling $40,080: the ceiling is set to the floor, and the plan runs");
+  SWR.core.solveGuardrail = function () { return { feasible: true, solveFor: "ceiling", value: 40190 }; };
+  solveCeiling(40050);
+  A(unc(g("spendCeiling").value) === 40100, "...and otherwise rounded down as before (" + g("spendCeiling").value + ")");
+  SWR.core.solveGuardrail = real;
+  // The same without a stand-in. Of the most that 95% allows as constant spending, a
+  // floor just above the last full $100 leaves the ceiling next to no room.
+  g("spendPercent").value = "9";
+  var most = SWR.core.solveSpending(asked, SWR_DATA, 0.95), floor = Math.floor(most / 100) * 100 + 1;
+  solveCeiling(floor);
+  A(unc(g("spendCeiling").value) >= floor && unc(g("spendCeiling").value) <= most + 200 && g("formMsg").textContent === "" && !SWR.ui.__stale(),
+    "a real search with no room above the floor: floor $" + floor + ", ceiling $" + g("spendCeiling").value);
+  g("spendPercent").value = "4"; g("spendFloor").value = solvedFloor; g("spendCeiling").value = "60000";
+  fire(g("inputs"), "submit");
+})();
 
 // The headline swaps for self-limiting strategies: a percentage plan cannot run
 // out, so showing "100% success" would be content-free. It must show the income
@@ -1286,6 +1311,41 @@ A(textOf(document.getElementById("report")).indexOf("retirement simulation repor
   fire(g("inputs"), "submit");
 })();
 
+// ===== the floor and ceiling belong to the strategies whose panel shows them =====
+// What was typed there stays in its box when another strategy is chosen. The report
+// printed it all the same: "Constant: $40,000/yr; floor $35,000", which was never applied.
+(function () {
+  var g = function (id) { return document.getElementById(id); };
+  function strategyLine() {
+    (window._ev.beforeprint || []).forEach(function (f) { f(); });
+    return (textOf(g("report")).match(/Withdrawal strategy\s*(.*?)\s*Fees \//) || ["", "not found"])[1];
+  }
+  g("runMonteCarlo").checked = false; g("spendFloor").value = "35000"; g("spendCeiling").value = "90000";
+  ["percent", "vpw", "cape", "constant", "guyton"].forEach(function (st) {
+    g("strategy").value = st; fire(g("strategy"), "change"); fire(g("inputs"), "submit");
+    var line = strategyLine(), shown = st !== "constant" && st !== "guyton";
+    A(/^[A-Z]/.test(line) && /; floor \$35,000; ceiling \$90,000$/.test(line) === shown && /floor|ceiling/.test(line) === shown,
+      st + ": the report " + (shown ? "names the floor and ceiling" : "doesn't mention a floor or ceiling") + " (" + line + ")");
+  });
+  g("spendFloor").value = ""; g("spendCeiling").value = "";
+})();
+
+// ===== worst, median and best case =====
+(function () {
+  var g = function (id) { return document.getElementById(id); };
+  function cases() {
+    return g("detailBody").children.map(textOf).filter(function (t) { return /^\s*(Worst|Median|Best) case/.test(t); });
+  }
+  var dollars = function (t) { var m = /Average spending \(real\)\s*\$([\d.,]+)k/.exec(t); return m ? +m[1] : NaN; };
+  g("runMonteCarlo").checked = false; g("strategy").value = "vpw"; fire(g("strategy"), "change"); fire(g("inputs"), "submit");
+  var c = cases(), paid = c.map(dollars), years = c.map(function (t) { return (/Retired in\s*(\d+)/.exec(t) || [])[1]; });
+  A(c.length === 3 && c.every(function (t) { return /Survived/.test(t) && /End \(real\)\s*\$0/.test(t); }) &&
+    paid[0] < paid[1] && paid[1] < paid[2] && years[0] !== years[2],
+    "VPW always ends at $0, so its cases show what they paid out: $" + paid.join("k, $") + "k a year (" + years.join(", ") + ")");
+  g("strategy").value = "constant"; fire(g("strategy"), "change"); fire(g("inputs"), "submit");
+  A(cases().length === 3 && !/Average spending/.test(cases().join(" ")), "constant spending is the same in every case, so it isn't listed");
+})();
+
 // ===== percentage of portfolio: years at the spending floor =====
 (function () {
   var g = function (id) { return document.getElementById(id); };
@@ -1364,6 +1424,14 @@ A(textOf(document.getElementById("report")).indexOf("retirement simulation repor
   A(comp(function () { g("compTimes").value = "12.5"; }).indexOf("a whole number") >= 0, "compounding 12.5 times a year is refused, not run as 13");
   A(comp(function () { g("compRate").value = ""; }).indexOf("Enter a growth rate") >= 0, "a cleared rate is refused, not run as 5%");
   A(comp(function () { g("compYears").value = ""; }).indexOf("in whole years") >= 0, "cleared years are refused, not run as 5");
+  // Up to $10 trillion is accepted. Both used to stop at $1 trillion without saying so, and
+  // showed its figures beside the amount that was typed.
+  A(loan(function () { g("loanAmount").value = "10,000,000,000,000"; g("loanApr").value = "0"; g("loanTerm").value = "10"; }) === "" &&
+    g("loanPayment").textContent === "$83,333,333,333.33" && /10y 0m/.test(textOf(g("loanStats"))),
+    "a $10 trillion loan is worked out for $10 trillion (" + g("loanPayment").textContent + " a month for 10 years)");
+  A(loan(function () { g("loanAmount").value = "10000000000001"; }).indexOf("$10 trillion") >= 0 && g("loanPayment").textContent === "UNTOUCHED", "...and a dollar more is refused");
+  A(comp(function () { g("compPrincipal").value = g("compAddition").value = "10000000000000"; g("compRate").value = "0"; g("compYears").value = "2"; }) === "" &&
+    g("compFv").textContent === "$30,000,000,000,000.00", "$10 trillion and as much again each year for two years is $30 trillion (" + g("compFv").textContent + ")");
   loan(function () {}); comp(function () {});
 })();
 

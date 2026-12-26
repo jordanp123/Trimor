@@ -4,7 +4,7 @@ worker_parity.py -- the page and the Worker must agree on Monte Carlo options.
 
 A Monte Carlo setting the user types travels through four hops:
 
-    ui.js opts  ->  postMessage({...})  ->  worker.js msg.*  ->  mc.run(opts)
+    ui.js opts  ->  ask({...})  ->  worker.js msg.*  ->  mc.run(opts)
 
 Every hop names its fields explicitly and silently drops the rest, while the
 engine tests call mc.run DIRECTLY and never cross a single hop. So a field
@@ -100,13 +100,15 @@ for n, obj in enumerate(mc_calls, 1):
           "worker.js mc.run site %d forwards every page option%s"
           % (n, "" if not missing else " (missing: %s)" % ", ".join(missing)))
 
-# ---- 4. hop: ui.js opts -> postMessage ------------------------------------
+# ---- 4. hop: ui.js opts -> ask(), which posts the message as it is ---------
 # Only payloads aimed at the Monte Carlo engine; a non-MC message need not
 # carry sampler options.
-payloads = [o for o in call_args(ui, "postMessage(")
+check(re.search(r"function ask\(job, here\).*?w\.postMessage\(job\);", ui, re.S) is not None
+      and ui.count("postMessage(") == 1, "ui.js posts to the worker in one place, ask(), and only what it was given")
+payloads = [o for o in call_args(ui, "ask(")
             if re.search(r'type:\s*"(montecarlo|solve|gsolve)"', o)]
 check(len(payloads) >= 3,
-      "found the worker postMessage payloads (%d)" % len(payloads))
+      "found the payloads for the worker (%d)" % len(payloads))
 
 for obj in payloads:
     kind = re.search(r'type:\s*"(\w+)"', obj).group(1)

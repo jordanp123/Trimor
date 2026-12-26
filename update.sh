@@ -109,9 +109,22 @@ open_log() {
   ln -sfn "logs/$name.log" "$BASE/update.log"
   ls -1t "$dir"/*.log | tail -n +61 | while IFS= read -r old; do rm -f "$old"; done
 }
+
+# plain_text -- pass its input on as plain text: printable ASCII, tabs and line ends.
+# What a container, an image or a download says can hold anything, and a terminal that
+# shows the log obeys control characters: they can hide lines or change what others say.
+plain_text() {
+  local LC_ALL=C line
+  while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "${line//[^[:print:][:blank:]]/}"
+  done
+}
 open_log
 # <<< log file ----------------------------------------------------------------
-exec > >(tee -a "$LOG") 2>&1
+# The two programs that write the log ignore signals, and stop by themselves once this
+# script has ended. Otherwise its closing line could get lost: systemd ends whatever is
+# left of a job as soon as the main script is done.
+exec > >(trap '' INT TERM; plain_text | tee -a "$LOG") 2>&1
 echo "=== update run started $(date -u +%FT%TZ) ==="
 trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ) ==="' ERR
 
@@ -310,22 +323,32 @@ NOT_CHECKED=""
 # the same internal network. It can't be done from inside nginx's own container,
 # whose filter refuses outgoing connections. The throwaway runs the very image that
 # is on trial, so it is locked in like the rest: it runs as nobody, with little
-# memory, and CHECK_LIMITS adds the tunnel's filter, which does allow connections.
+# memory, for 30 seconds at most, and CHECK_LIMITS adds the tunnel's filter, which
+# does allow connections.
 site_answers() {
-  local net image
+  local net image name="webswr-check-$$-$RANDOM" rc=0
   net="$("$1" inspect -f '{{range $name, $at := .NetworkSettings.Networks}}{{$name}} {{$at.IPAddress}}{{end}}' "$2" || true)"
   image="$("$1" inspect -f '{{.Image}}' "$2" || true)"
   case "$net" in ?*" "?*) ;; *) echo "its network address is unknown"; return 125 ;; esac
-  "$1" run --rm --network "${net% *}" --user 65534:65534 --read-only --cap-drop ALL \
-    --security-opt no-new-privileges "${CHECK_LIMITS[@]}" --memory 64m --pids-limit 64 \
-    --entrypoint wget "$image" -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
+  timeout -s KILL 30 "$1" run --rm --name "$name" --network "${net% *}" --user 65534:65534 \
+    --workdir / --read-only --cap-drop ALL --security-opt no-new-privileges "${CHECK_LIMITS[@]}" \
+    --memory 64m --pids-limit 64 \
+    --entrypoint wget "$image" -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/" || rc=$?
+  # If the time ran out, the container is still there. (Should it resist, the next try
+  # has a name of its own: "name in use" would count as a check that couldn't be run.)
+  [ "$rc" -eq 0 ] || "$1" rm -f "$name" >/dev/null 2>&1 || true
+  return "$rc"
 }
 
 # tunnel_connected ENGINE CONTAINER -- cloudflared's own health check: succeeds
 # once it has a connection to Cloudflare.
 tunnel_connected() {
-  "$1" exec "$2" cloudflared tunnel --metrics 127.0.0.1:20241 ready
+  timeout -s KILL 30 "$1" exec "$2" cloudflared tunnel --metrics 127.0.0.1:20241 ready
 }
+
+# first N -- pass on the first N bytes and swallow the rest. (`head` by itself stops
+# reading, and a program that can't get rid of its output fails for that reason.)
+first() { head -c "$1"; cat > /dev/null; }
 
 # run_of ENGINE PART -- the state, ID and starting time of its container. One that
 # died and was started again gives a different answer; no container gives none.
@@ -338,7 +361,10 @@ run_of() {
 
 # works ENGINE PART PROBE -- look at PART every 5 seconds. True once it has been
 # up for 15 and PROBE succeeds; false as soon as it isn't running or has been
-# restarted, or if PROBE still fails after a minute.
+# restarted, or if PROBE still fails after a minute (a few, if it has to be cut off).
+# Whatever PROBE says comes from the container, so it is cut short and put on one line:
+# it can't fill the log, or pass for a line of it. (pipefail: should that go wrong, the
+# check has failed. Nothing here may turn a failure into a success.)
 works() {
   local run="" now try said="" rc=0
   for try in 1 2 3 4 5 6 7 8 9 10 11 12; do
@@ -348,8 +374,11 @@ works() {
     [ "${run:=$now}" = "$now" ] || { echo "!! $2 keeps restarting" >&2; return 1; }
     [ "$try" -ge 3 ] || continue
     rc=0
-    said="$("$3" "$1" "$(part_id "$2")" 2>&1 || exit $?)" || rc=$?
+    said="$(set -o pipefail
+      { "$3" "$1" "$(part_id "$2")" 2>&1 || exit $?; } | first 500 | LC_ALL=C tr '\n' ' ' || exit $?)" || rc=$?
     [ "$rc" -ne 0 ] || { echo "$2: running and working"; return 0; }
+    # (Some versions of `timeout` say 124 here, others 137.)
+    case "$rc" in 124|137) said="the check was cut off, after 30 seconds or for lack of memory" ;; esac
   done
   case "$rc" in
     125|126|127) # The engine couldn't run PROBE, which says nothing about PART.
@@ -377,7 +406,8 @@ put_live() {
     return 0
   fi
   echo "!! $2 does not work. Its latest messages:" >&2
-  show_part "$2" >&2 || true
+  # (plain_text also ends the last line, should it be cut off in the middle.)
+  { show_part "$2" 2>&1 || true; } | first 8000 | plain_text | sed 's/^/  | /' >&2 || true
   if [ -n "$4" ] && "$1" tag "$4" "$3"; then back="image"; fi
   if [ -s "$5.before" ] && mv -f "$5.before" "$5"; then
     if [ -n "$back" ]; then back="image and filter" new="one of the new ones does not work"; else back="filter"; fi

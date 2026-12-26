@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The choice fields a share link can set must agree between index.html and ui.js.
+"""The choice fields a share link can set must agree between index.html and ui.js,
+and so must the strategies that a spending floor and ceiling count for.
 
 ui.js resets any value outside SELECT_OPTIONS to the field's default, because a
 value a <select> doesn't offer used to leave it blank while the run quietly used
@@ -57,6 +58,17 @@ for name in sorted(persisted):
     if re.search(r'<select[^>]*\bid="%s"' % name, html):
         check(name in lists or name == "longevity",
               "share-link dropdown %s is covered by SELECT_OPTIONS (or longevity's own list)" % name)
+
+# A spending floor and ceiling count only while their fields are on show. hasBounds()
+# says so for the run, the strat- classes on their row for the page.
+used = re.search(r"const hasBounds = \(strategy\) => (\[[^\]]*\])\.indexOf\(strategy\) >= 0;", ui)
+used = set(re.findall(r'"(\w+)"', used.group(1))) if used else set()
+rows = re.split(r'(?=<div class="[^"]*\bstrat\b)', html)
+shown = {name: [set(re.findall(r"\bstrat-(\w+)", re.match(r'<div class="([^"]*)"', row).group(1)))
+                for row in rows[1:] if 'id="%s"' % name in row] for name in ("spendFloor", "spendCeiling")}
+check(used and all(where == [used] for where in shown.values()),
+      "the spending floor and ceiling count where they are on show (%s)" % ", ".join(sorted(used)))
+check(used <= set(lists.get("strategy", [])), "and those are all strategies the page offers")
 
 print("\nSELECT PARITY: " + ("all checks passed" if not fails else "%d FAILED" % len(fails)))
 sys.exit(1 if fails else 0)

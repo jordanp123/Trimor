@@ -15,6 +15,9 @@ services:
       args:
         SUBPATH: ${SUBPATH:-webswr}
     container_name: ${STACK_NAME:-WebSWR}
+    # Set here, not left to the image: the engine creates an image's working folder if
+    # it is missing, and a bad image could name one it shouldn't.
+    working_dir: /
     read_only: true
     user: "${APP_UID:-17001}:${APP_UID:-17001}"
     restart: unless-stopped
@@ -41,6 +44,7 @@ services:
     user: "${TUNNEL_UID:-17000}:${TUNNEL_UID:-17000}"
     container_name: cloudflared-tunnel-${STACK_NAME:-WebSWR}
     image: cloudflare/cloudflared
+    working_dir: /
     read_only: true
     cpu_shares: 768
     deploy:
