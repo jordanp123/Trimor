@@ -28,8 +28,8 @@ ReadOnlyTmpfs=false
 NoNewPrivileges=true
 DropCapability=ALL
 # The system calls nginx may make: Podman's default minus what nginx never uses
-# (made by deploy/seccomp/make_filters.py). install.sh puts the file here, outside
-# the webroot and the checkout, so the nightly job can't change it. If the file is
+# (made by deploy/seccomp/make_filters.py). install.sh brings the file, outside the
+# webroot and the checkout, so a commit alone can't change it. If the file is
 # missing, the container doesn't start.
 SeccompProfile=%h/.config/webswr/seccomp-nginx.json
 

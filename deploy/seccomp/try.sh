@@ -15,10 +15,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SITE_IMAGE="localhost/webswr-website:latest"
 TUNNEL_IMAGE="docker.io/cloudflare/cloudflared:latest"
 SUBPATH="$(sed -n 's/^SUBPATH=//p' "$HERE/../../../config.webswr" 2>/dev/null | tail -1 | tr -d '\r')"
+SUBPATH="${SUBPATH:-webswr}"
 # The same settings as the real containers (tests/deploy_parity.py compares them),
 # except for the private range of user IDs: the account may not have room for two
 # more of those.
 SAFE=(--read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges)
+# The nightly job's own check of the site, word for word, so that what passes here
+# passes there. It fetches the site from a container that has the tunnel's filter.
+eval "$(sed -n '/^site_answers() {$/,/^}$/p' "$HERE/../bin/webswr-update.sh")"
+CHECK_LIMITS=(--read-only-tmpfs=false --security-opt "seccomp=$HERE/tunnel.json")
 
 fails=0
 ok()  { echo "  ok: $1"; }
@@ -27,8 +32,11 @@ remove() { podman rm -f -t 10 webswr-try-site webswr-try-tunnel >/dev/null 2>&1;
 running() { [ "$(podman inspect -f '{{.State.Status}}' "$1" 2>/dev/null)" = running ]; }
 # The copies log to a file: reading the system journal can take extra rights.
 copy() { podman run -d --log-driver=k8s-file "$@" >/dev/null; }
-# A container with Podman's own filter, for the comparisons and to fetch the site.
-plain() { podman run --rm --network webswr-backend "${SAFE[@]}" --entrypoint "$1" "$SITE_IMAGE" "${@:2}"; }
+# A throwaway container for one command: `plain` has Podman's own filter, for the
+# comparisons and to fetch the site, and `limited` has nginx's new one.
+throwaway() { podman run --rm --network webswr-backend "${SAFE[@]}" --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16M "$@"; }
+plain() { throwaway --entrypoint "$1" "$SITE_IMAGE" "${@:2}"; }
+limited() { throwaway --security-opt "seccomp=$HERE/nginx.json" --entrypoint "$1" "$SITE_IMAGE" "${@:2}"; }
 
 [ "$(id -u)" != 0 ] || { echo "Run this as the account the site runs under, not as root." >&2; exit 2; }
 for need in "image exists $SITE_IMAGE" "image exists $TUNNEL_IMAGE" "secret inspect webswr-tunnel-token"; do
@@ -51,8 +59,16 @@ if ! running webswr-try-site || [ -z "$address" ]; then
   bad "nginx doesn't start; its last messages:"
   podman logs --tail 15 webswr-try-site 2>&1 | sed 's/^/        /'
 else
-  if plain wget -q -T 5 -O /dev/null "http://$address:8080/${SUBPATH:-webswr}/"; then ok "it starts, and the site answers"
-  else bad "it starts, but the site doesn't answer"; fi
+  if said="$(site_answers podman webswr-try-site 2>&1)"; then ok "it starts, and the nightly job's check gets an answer"
+  else bad "it starts, but the nightly job's check fails: $said"; fi
+  # Every file of the site, as it is and compressed.
+  files="$(podman exec webswr-try-site find "/usr/share/nginx/html/$SUBPATH" -type f | sed 's|^/usr/share/nginx/html||')"
+  # shellcheck disable=SC2086  # deliberate: one argument per file
+  lost="$(plain sh -c 'for f in "$@"; do for how in identity gzip; do
+      wget -q -T 5 -O /dev/null --header "Accept-Encoding: $how" "$0$f" 2>/dev/null || echo "$f ($how)"
+    done; done' "http://$address:8080" $files)"
+  if [ -n "$files" ] && [ -z "$lost" ]; then ok "it serves all $(echo "$files" | wc -l | tr -d ' ') files, also compressed"
+  else bad "it doesn't serve every file: ${lost:-none found}"; fi
   # Each "refused" counts only if the same command does work under Podman's filter.
   if ! plain unshare -U true 2>/dev/null; then echo "  --: this host already refuses namespaces in containers, so that can't be compared"
   elif podman exec webswr-try-site unshare -U true 2>/dev/null; then bad "it can still make a namespace of its own"
@@ -60,6 +76,22 @@ else
   if ! plain nc -z -w 3 "$address" 8080; then bad "the test for outgoing connections doesn't work here"
   elif podman exec webswr-try-site nc -z -w 3 "$address" 8080 2>/dev/null; then bad "it can still open connections"
   else ok "it can't open connections, not even to itself"; fi
+  # nginx can turn its search patterns into code while it runs. The site doesn't use
+  # that, but it needs memory that is writable and runnable at once, so it shows
+  # whether there is any to be had.
+  code='nginx -g "daemon off; pcre_jit on;" >/dev/null 2>&1 & sleep 2
+    case "$(cat /proc/$!/maps)" in *" rwxp "*) echo yes ;; *nginx*) echo no ;; *) echo "nginx stopped" ;; esac'
+  before="$(plain sh -c "$code" 2>&1)"; after="$(limited sh -c "$code" 2>&1)"
+  if [ "$before" != yes ]; then echo "  --: can't tell here whether memory can be writable and runnable at once ($before)"
+  elif [ "$after" = no ]; then ok "no memory is writable and runnable at once (Podman's own filter allows that)"
+  else bad "memory can still be writable and runnable at once ($after)"; fi
+  # /dev/null knows no such command. What matters is who says so: device or filter.
+  before="$(plain blockdev --getbsz /dev/null 2>&1)"; after="$(podman exec webswr-try-site blockdev --getbsz /dev/null 2>&1)"
+  case "$before//$after" in
+    *"not implemented"*//*) echo "  --: this host already refuses unusual device commands, so that can't be compared" ;;
+    *//*"not implemented"*) ok "it can't send unusual commands to devices (Podman's own filter allows that)" ;;
+    *) bad "it can still send unusual commands to devices ($after)" ;;
+  esac
 fi
 
 echo "== cloudflared, with $HERE/tunnel.json"
@@ -83,20 +115,25 @@ if [ "$connected" = no ]; then
 else
   sleep 10   # all four connections, and a moment to fall over
   mine="$(protocols webswr-try-tunnel)"
-  live="$(podman ps -q --filter label=PODMAN_SYSTEMD_UNIT=webswr-cloudflared.service | head -1)"
-  [ -z "$live" ] || live="$(protocols "$live")"
+  live_id="$(podman ps -q --filter label=PODMAN_SYSTEMD_UNIT=webswr-cloudflared.service | head -1)" live=""
+  [ -z "$live_id" ] || live="$(protocols "$live_id")"
   if ! running webswr-try-tunnel; then bad "cloudflared connected, then stopped"
   elif [ -z "$mine" ]; then bad "cloudflared says it is connected, but its log doesn't show how"
   elif [ -n "$live" ] && [ "$mine" != "$live" ]; then bad "it connects over ${mine% }, while the live tunnel uses ${live% }"
   else ok "it connects to Cloudflare (over ${mine% }$([ -n "$live" ] && echo ", like the live one"))"; fi
 fi
 
-# What the filters refused that a program did ask for. Harmless if all is ok above.
+# What the filters refused that a program did ask for, and errors that the live tunnel
+# doesn't report (times and numbers left out). Harmless if all is ok above.
 for name in webswr-try-site webswr-try-tunnel; do
   podman logs "$name" 2>&1 | grep -i 'not implemented' | sort -u | head -5 | sed "s/^/  note, from $name: /"
 done
+errors() { podman logs "$1" 2>&1 | sed -nE 's/^[^ ]+ (ERR|FTL) //p' | sed -E 's/[0-9a-f-]{8,}|[0-9]+/#/g' | sort -u; }
+if [ -n "${live:-}" ]; then   # its log can be read
+  comm -23 <(errors webswr-try-tunnel) <(errors "$live_id") | head -5 | sed 's/^/  note, only in the copy of the tunnel: /'
+fi
 
 echo
-if [ "$fails" -eq 0 ]; then echo "Both programs work with these filters. To use them: deploy/install.sh, then restart both containers."
+if [ "$fails" -eq 0 ]; then echo "Both programs work with these filters. To use them, run deploy/install.sh; the next nightly run puts them in force."
 else echo "$fails FAILED. Nothing was changed; the live containers keep their current filter."; fi
 [ "$fails" -eq 0 ]

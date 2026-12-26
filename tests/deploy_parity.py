@@ -17,6 +17,7 @@ else is a failure.
 """
 import os
 import re
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -45,9 +46,10 @@ ACCEPTED_DIFFS = """
     "last-good" name, because a reboot rebuilds the site on its own. Compose
     never does that, so it goes back to what was running; a second name would not
     survive docker's prune anyway.
-  - podman reads the system-call filters from ~/.config/webswr, where only
-    install.sh writes them; compose reads them from the webroot, so there they
-    change with the (signed) checkout.
+  - podman reads the system-call filters from ~/.config/webswr, where install.sh
+    leaves a new one waiting for the next update run; compose reads them from the
+    webroot, so there they come with the (signed) checkout. Either way the run
+    that puts one in force checks it, and can go back.
   - podman needs ReadOnlyTmpfs=false, or it adds writable folders from which
     programs can be run. Docker adds only /dev/shm (64 MB, noexec).
   - podman also builds without capabilities; docker's builder has no such option.
@@ -222,6 +224,8 @@ for label, needle in (
 # step is matched at the start of a line and must be there exactly once, so
 # neither a comment nor a second copy can satisfy (or hide) one.
 #   - fetch_data before fetch_cape: CAPE aligns to its year axis;
+#   - the filters in use are set aside before the new ones overwrite them (docker), or
+#     each new one goes in just before its container is checked (podman);
 #   - podman notes its last-good images before the pull and build take their names;
 #   - the site has to work before the tunnel is touched;
 #   - the base image's age is read after the build has fetched it and before the
@@ -230,6 +234,7 @@ for label, needle in (
 #   - the age is reported beside the OK line, where it can't scroll away.
 ORDER = {
     "docker": (d_sh, [
+        "for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do\n", "cp -r \"$CHECKOUT_DIR\"/* \"$BASE/\"\n",
         "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_data.py",
         "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_cape.py",
         "SITE_GOOD=", "docker compose pull\n", "docker compose build --pull\n",
@@ -239,7 +244,8 @@ ORDER = {
         "python3 fetch_data.py", "python3 fetch_cape.py",
         "podman image exists \"$SITE_GOOD\" || podman tag \"$IMAGE_TAG\" ",
         "podman pull ", "podman build --pull ", "systemctl --user daemon-reload\n",
-        "put_live podman \"$SITE_UNIT\" ", "put_live podman \"$TUNNEL_UNIT\" ",
+        "bring_in \"$SITE_FILTER\"\n", "put_live podman \"$SITE_UNIT\" ",
+        "bring_in \"$TUNNEL_FILTER\"\n", "put_live podman \"$TUNNEL_UNIT\" ",
         "BASE_REPORT=\"$(base_image_report podman ", "podman system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
 }
 for label, (sh, steps) in ORDER.items():
@@ -286,9 +292,10 @@ check(all(re.search(r'^# <<< log file[^\n]*\nexec > >\(tee -a "\$LOG"\) 2>&1\nec
       "both scripts write to that log from the start line on")
 
 # Podman's containers read their filters from here. They have to be in place
-# before a unit that names them, or a restart in between would fail.
+# before a unit that names them, or a restart in between would fail. (That a filter in
+# use isn't overwritten is in update_run_test.sh, which runs install.sh.)
 inst = read("deploy", "install.sh")
-copy = inst.find('  install -m 0644 "$SCRIPT_DIR/seccomp/$f.json" "$CONF_DIR/seccomp-$f.json"\n')
+copy = inst.find('  used="$CONF_DIR/seccomp-$f.json"\n')
 check(0 < inst.find('CONF_DIR="${HOME}/.config/webswr"\n') < copy < inst.find('  render 0644 "$f" "$QUADLET_DIR"'),
       "install.sh puts the filters in ~/.config/webswr, before the units that need them")
 
@@ -317,14 +324,22 @@ for label, qpairs, kind in (("website", site_q, "nginx"), ("tunnel", tun_q, "tun
           "%s: try.sh starts its copy like the real one%s" % (label, " (missing: %s)" % gone if gone else ""))
 check("\nSAFE=(--read-only --read-only-tmpfs=false --cap-drop=ALL --security-opt=no-new-privileges) \n" in trial,
       "try.sh's copies are as restricted as the real containers")
+# It borrows the nightly job's check of the site, by cutting it out of that script.
+# Do the cutting here too, and compare the limits that go with it.
+cut = re.search(r"^eval .*$", read("deploy", "seccomp", "try.sh"), re.M)
+borrowed = subprocess.run(["bash", "-c", 'HERE="$1"; %s; declare -f site_answers' % (cut.group(0) if cut else "false"),
+                           "-", os.path.join(ROOT, "deploy", "seccomp")], stdout=subprocess.PIPE).stdout.decode()
+limits = [re.findall(r"^CHECK_LIMITS=\((.*?)\)", sh, re.M) for sh in (read("deploy", "seccomp", "try.sh"), p_sh)]
+check(' run --rm --network ' in borrowed and len(limits[1]) == 1
+      and [x.replace("$HERE/tunnel.json", "$TUNNEL_FILTER") for x in limits[0]] == limits[1],
+      "try.sh asks for the site the way the nightly job does")
 
 # The webroot is rebuilt from the same list, and the same fetch outputs return.
 d_rm = re.search(r"rm -rf (css [^\n]+)", d_sh).group(1)
 p_rm = re.search(r"rm -rf (css [^\n]+)", p_sh).group(1)
 check(d_rm == p_rm, "both scripts wipe the same webroot paths (%s)" % d_rm)
-d_out = re.search(r"for f in ([^;\n]+); do", d_sh).group(1)
-p_out = re.search(r"for f in ([^;\n]+); do", p_sh).group(1)
-check(d_out == p_out, "both scripts copy back the same fetch outputs")
+d_out, p_out = (re.findall(r"for f in (js/[^;\n]+); do", sh) for sh in (d_sh, p_sh))
+check(d_out == p_out and len(d_out) == 1, "both scripts copy back the same fetch outputs%s" % (" (%s)" % d_out[0] if d_out else ""))
 
 print("\n== config surface ==")
 example = read("config.webswr.example")

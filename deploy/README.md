@@ -105,9 +105,11 @@ assembles the webroot, fetches data, builds and starts everything), and enable
 the timer.
 
 `install.sh` is safe to re-run — after editing a unit, pulling a new version, or
-moving the webroot. Changed units and filters take effect when the containers
-restart: `systemctl --user restart webswr-website webswr-cloudflared`. Flags: `--yes` to accept the detected webroot, `--base-dir
-PATH` (or `WEBSWR_BASE=PATH`) to point elsewhere, `--help` for usage.
+moving the webroot. It restarts nothing. Changed units take effect when the
+containers restart: `systemctl --user restart webswr-website webswr-cloudflared`.
+A changed [filter](#the-system-call-filters) waits for the next nightly run.
+Flags: `--yes` to accept the detected webroot, `--base-dir PATH` (or
+`WEBSWR_BASE=PATH`) to point elsewhere, `--help` for usage.
 
 **It does the interpolation Quadlet can't.** Quadlet files are systemd units, so
 they don't expand `${VAR}`. `install.sh` reads your `config.webswr` once and
@@ -215,25 +217,29 @@ grep -hE '=== OK|ABORTED' $(ls -tr ~/webswr/logs/*.log) | tail -30 # one line pe
 ls ~/webswr/logs                                                  # earlier weeks
 ```
 
-**A new image has to prove itself.** It can start and still not work, so after
-restarting a container on its new image the script keeps looking at it: it has to
-stay up, and it has to do its job within a minute. For the site that means
-answering a request from another container; for the tunnel, reporting a connection
-to Cloudflare. If it doesn't, the last image that worked is put back and checked
-in the same way, and the run ends in `ABORTED`. The site goes first, and the
-tunnel is left alone if the site fails. What to know about it:
+**A new image or filter has to prove itself.** A container can start on it and still
+not work, so the script keeps looking: the container has to stay up, and it has to
+do its job within a minute. For the site that means answering a request from
+another container; for the tunnel, reporting a connection to Cloudflare. If it
+doesn't, the last image and [filter](#the-system-call-filters) that worked are put
+back and checked in the same way, and the run ends in `ABORTED`. The site goes
+first, and the tunnel is left alone if the site fails. What to know about it:
 
 - The log names the container and the reason, and prints its latest messages.
 - The last images that worked carry the name `last-good` (`podman images | grep
   last-good`). It moves on only after a new image has passed.
-- **It puts back an image, not settings.** If a changed unit or filter is what
-  broke the container, the older image fails too, and the log says so. That is
-  why `install.sh` asks you to restart the containers while you can watch.
+- **It doesn't put back a unit.** If a changed unit is what broke the container, the
+  older image fails too, and the log says so. That is why `install.sh` asks you to
+  restart the containers while you can watch if it changed one.
+- The container that asks the site for a page is thrown away afterwards. It runs the
+  image on trial, so it is locked in like the others: no privileges, nothing to
+  write to, little memory, and the tunnel's filter.
 - **Restarting the server** builds the site's image again (from the nginx image
   already there), and nothing checks it at that point. After a failed night, find
   the cause before you restart the server, or start the updater right after it.
 - If the check itself can't be run, the new image stays, and the log says
-  `WARNING … could not be checked`.
+  `WARNING … could not be checked`. A new filter then stays on trial: until a check
+  succeeds, a later run can still go back to the old one.
 
 If the refresh stops (a source goes away, a history check refuses a download, a
 commit fails the signature gate), the site keeps serving its last good build,
@@ -252,9 +258,10 @@ no place to announce it, so look now and then:
 grep -E 'base image|=== OK|ABORTED' ~/webswr/update.log | tail -2
 ```
 
-The nightly run never replaces the installed script, units or filters. When a
-commit changes anything in `deploy/`, re-run `install.sh` once that commit has
-been deployed, and restart the containers if it changed a unit or a filter.
+A commit by itself never changes the installed script, units or filters. When one
+changes anything in `deploy/`, re-run `install.sh` once that commit has been
+deployed. If it changed a unit, restart the containers while you can watch. If it
+changed a filter, [try it first](#try-them-then-switch-them-on).
 
 ## The system-call filters
 
@@ -262,23 +269,30 @@ Containers share the host's kernel, so a flaw in the kernel is the usual way out
 of one. A program reaches the kernel only through system calls, and Podman
 already refuses those that no ordinary container needs. The two files in
 `seccomp/` go further: each lists what *its* program may call, which is Podman's
-own list minus more than 70 calls that nginx or cloudflared never makes. The most
-important ones:
+own list minus more than 100 calls that nginx or cloudflared never makes, and a
+dozen others are limited to the forms they use. The most important effects:
 
 - **Neither can create a namespace.** Inside one of its own, a program is "root"
   again and can reach the firewall and driver code where many kernel break-outs
   start.
 - **nginx can't open a connection**, to anything. It only answers. That holds
   even if the network settings were wrong.
-- Mounting, the kernel's key store, looking into other programs, running a
-  program from memory, and the rarer kinds of sockets are refused as well.
+- **No new programs.** No memory can be writable and runnable at once, or made
+  runnable later. The few folders a program can write to are mounted `noexec`, and
+  programs that exist only in memory are refused. So whoever takes over nginx has to
+  make do with what its image holds: a shell and its small tools. One gap needs
+  [a setting on the server](#one-setting-for-the-server-itself).
+- Mounting, the kernel's key store, looking into other programs, most commands to
+  devices, and the rarer kinds of sockets are refused as well.
 
 It is a second line of defence, not a replacement for kernel updates: a flaw in a
 call that the program does need stays open until the host is patched.
 
-`install.sh` copies the files to `~/.config/webswr/`, outside the webroot and the
-checkout, so the nightly job can't change them. (The Docker deployment reads them
-from the webroot instead; see the end of the next section.)
+The filters in use are in `~/.config/webswr/`, outside the webroot and the checkout,
+and only `install.sh` brings new ones there, so a commit alone can't change them. A
+new one waits beside the one in use until the next update run. That run puts it in
+force, because it also checks the container and can put the old one back. (The Docker
+deployment reads them from the webroot instead; see the end of the next section.)
 
 ### Try them, then switch them on
 
@@ -287,47 +301,57 @@ contains them has to be on the server already.
 
 1. Try them. This starts a second copy of both containers with the filters, checks
    that both work and that the filters really refuse things, and removes the
-   copies. It takes about a minute and doesn't touch the live containers.
+   copies. It takes a minute or two and doesn't touch the live containers.
 
    ```sh
    ~/webswr/Trimor/deploy/seccomp/try.sh
    ```
 
-2. If it ends with "Both programs work with these filters", install them and
-   restart both containers:
+2. If it ends with "Both programs work with these filters", install them. Nothing
+   restarts yet:
 
    ```sh
    ~/webswr/Trimor/deploy/install.sh --yes
-   systemctl --user restart webswr-website webswr-cloudflared
    ```
 
-3. Check that they are in force. The first two commands should each show one of
-   the two file names, and the last one should say `Function not implemented`:
+3. The next nightly run puts them in force, with the restart it does every night
+   anyway. To have it now instead, start that run yourself:
 
    ```sh
+   systemctl --user start webswr-update.service
+   ```
+
+   Afterwards, read the end of the log. You want `running and working` twice, then
+   `=== OK`:
+
+   ```sh
+   grep -E 'new system-call|running and working|FATAL|WARNING|=== OK|ABORTED' ~/webswr/update.log | tail -5
+   ```
+
+4. Check that they are in force. The first command should list the two `.json` files
+   and nothing that ends in `.new` or `.before`. The next two should each show one
+   of those names, and the last one should say `Function not implemented`:
+
+   ```sh
+   ls ~/.config/webswr
    podman inspect WebSWR --format '{{.HostConfig.SecurityOpt}}'
    podman inspect cloudflared-tunnel-WebSWR --format '{{.HostConfig.SecurityOpt}}'
    podman exec WebSWR unshare -U true
    ```
 
-4. Run the updater once and read the end of the log. You want `running and
-   working` twice, then `=== OK`:
-
-   ```sh
-   systemctl --user start webswr-update.service
-   grep -E 'running and working|FATAL|WARNING|=== OK|ABORTED' ~/webswr/update.log | tail -3
-   ```
-
 **The Docker deployment** has nothing to install: the `update.sh` run that brings a
-new or changed filter also puts it in force. Do the very first such run by hand
-and watch it, because the script that can go back to an earlier image only takes
-over in the run after it.
+new or changed filter also puts it in force, checks it, and goes back if need be. It
+tries a filter that failed again every night, until a commit changes it. Do the very
+first run that brings filters by hand and watch it, because the script that can go
+back only takes over in the run after it.
 
 ### If a container doesn't work with its filter
 
 A refused call fails with `Function not implemented`, and the program usually logs
-that. To go back to Podman's own list, put a `#` in front of `SeccompProfile=` in
-the installed unit (`~/.config/containers/systemd/webswr-website.container` or
+that. The update run has then gone back to the old filter already, and stays with it
+until `install.sh` brings another. To do without a filter of its own and go back to
+Podman's, put a `#` in front of `SeccompProfile=` in the installed unit
+(`~/.config/containers/systemd/webswr-website.container` or
 `webswr-cloudflared.container`), then:
 
 ```sh
@@ -354,6 +378,39 @@ python3 tests/seccomp_test.py
 ```
 
 Commit the result, and once it is on the server go through the four steps above.
+
+### One setting for the server itself
+
+"No new programs" has one gap that a filter can't close. Every program may open its own
+memory as a file, `/proc/self/mem`, and Linux lets it write there even where that
+memory is read-only, its own code included. Debuggers need this. Nothing in these
+containers does, but it is a setting of the whole server, so `install.sh` leaves it
+to you. Everything works without it.
+
+See what your server allows now. This takes one byte of its own read-only memory and
+writes the same byte back, so it changes nothing:
+
+```sh
+python3 -c '
+import os
+at = next(int(line.split("-")[0], 16) for line in open("/proc/self/maps") if " r--p " in line)
+mem = os.open("/proc/self/mem", os.O_RDWR)
+byte = os.pread(mem, 1, at)
+try: os.pwrite(mem, byte, at); print("open")
+except OSError: print("closed")'
+```
+
+If it says `open`, add `proc_mem.force_override=ptrace` to the kernel's boot options.
+How depends on the system. Two common ones:
+
+- **Debian, Ubuntu:** in `/etc/default/grub`, add it inside the quotes of
+  `GRUB_CMDLINE_LINUX_DEFAULT`, with a space before it. Then run `sudo update-grub`.
+- **Fedora, RHEL:** `sudo grubby --update-kernel=ALL --args=proc_mem.force_override=ptrace`
+
+It takes effect when the server restarts, so do that when it suits you, and run the
+test again: it should say `closed`. Debuggers still work. If it still says `open`, the
+kernel is too old to know the setting (6.12 does, and so do some older ones), and it
+does no harm there.
 
 ## Signed commits (the deploy gate)
 

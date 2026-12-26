@@ -60,8 +60,8 @@ There is **no build step** — the scripts are plain classic `<script>` files.
 The repo ships the production deployment two equivalent ways — a hardened
 `nginx/nginx-unprivileged` container behind a `cloudflared` tunnel, refreshed
 daily (fetch → verify every new commit is signed by a key you listed → regenerate
-market/CAPE data → rebuild → restart → check that both containers work, or put the
-last image that did back):
+market/CAPE data → rebuild → restart → check that both containers work, or go back
+to what did):
 
 - **[`deploy/`](deploy/) — rootless Podman + systemd Quadlets.** What this
   project's own server runs: no root-owned daemon, the daily job runs
@@ -126,8 +126,9 @@ stopped being updated, and a third that their log starts a new file each week
 without losing a line. Two more cover the containers themselves: one works out
 what the system-call filters would answer, for calls that must be refused and for
 calls the programs need; the other runs both update scripts from start to finish
-through about 20 situations, such as a new image that crashes or never answers. No test
-needs Podman or Docker, so they can't show how the real ones behave:
+through about 30 situations, such as a new image that crashes or a new filter that
+gets in a program's way. No test needs Podman or Docker, so they can't show how the
+real ones behave:
 `deploy/seccomp/try.sh` does that for the filters, on the server.
 
 ## How the data is built

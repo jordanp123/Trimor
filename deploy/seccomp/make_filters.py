@@ -13,8 +13,8 @@ here as well. Podman keeps its current list on any machine it is installed on:
     python3 deploy/seccomp/make_filters.py /usr/share/containers/seccomp.json
 
 Then read the diff, run tests/run.sh (seccomp_test.py checks both files against
-calls that must be refused and calls the programs need), and re-run
-deploy/install.sh on the server. Last made from containers-common 0.66.0.
+calls that must be refused and calls the programs need), and follow "Try them, then
+switch them on" in deploy/README.md. Last made from containers-common 0.66.0.
 """
 import json
 import os
@@ -36,6 +36,8 @@ REFUSE = {
     "looking into other programs": """ptrace process_vm_readv process_vm_writev
         process_madvise process_mrelease kcmp pidfd_getfd perf_event_open""",
     "programs that exist only in memory": "memfd_create memfd_secret",
+    # The ordinary ways are limited by argument: see "No new code" below.
+    "other ways to make memory runnable": "pkey_mprotect pkey_alloc pkey_free personality",
     "System V and POSIX message queues, shared memory": """ipc shmget shmat shmctl
         shmdt semget semop semctl semtimedop semtimedop_time64 msgget msgsnd msgrcv
         msgctl mq_open mq_unlink mq_notify mq_getsetattr mq_timedsend
@@ -46,10 +48,24 @@ REFUSE = {
     "rarely used calls with a history of flaws": """modify_ldt remap_file_pages tee
         fanotify_init fanotify_mark get_mempolicy mbind set_mempolicy
         set_mempolicy_home_node migrate_pages move_pages""",
-    "acting on the whole machine": "reboot syslog",
+    # Harmless by themselves, but attacks on the kernel are built from them. Some put
+    # chosen data into the kernel's memory. The others help to win a race between two
+    # calls: they make one of them wait, or choose the processor it runs on.
+    "parts of an attack": """setxattr lsetxattr fsetxattr getxattr lgetxattr
+        fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr
+        fremovexattr timerfd_create timerfd_settime timerfd_settime64
+        timerfd_gettime timerfd_gettime64 signalfd signalfd4 fallocate
+        sched_setaffinity sched_setscheduler sched_setparam sched_setattr
+        ioprio_set""",
+    # Both programs get their limits from outside, this filter among them, and load
+    # none of their own into the kernel.
+    "limits a program sets itself": """seccomp landlock_create_ruleset
+        landlock_add_rule landlock_restrict_self""",
+    "acting on the whole machine": """reboot syslog sync syncfs adjtimex
+        clock_adjtime clock_adjtime64""",
     # 32-bit twins of calls that are limited by argument below. (32-bit calls are
     # refused as a whole, so this only keeps the lists honest.)
-    "32-bit twins": "socketcall futex_time64",
+    "32-bit twins": "socketcall futex_time64 mmap2 fcntl64 send",
 }
 # Refused in one container only.
 REFUSE_NGINX = {
@@ -57,6 +73,7 @@ REFUSE_NGINX = {
     # on any network, whatever the network settings say.
     "outgoing connections": "connect",
     "moving data between pipes": "splice",
+    "watching files for changes": "inotify_init inotify_init1 inotify_add_watch inotify_rm_watch",
 }
 REFUSE_TUNNEL = {
     "the kernel's own asynchronous file access": """io_setup io_destroy io_submit
@@ -100,8 +117,34 @@ def rule(name, comment, *conditions):
 def rules_by_argument(kind):
     """The calls that are allowed only with certain arguments."""
     out = [rule("clone", "threads and processes, but no new namespaces", bits(0, 0x7E020000, 0))]
-    for value in (0, 8, 0x20000, 0x20008, ALL32):
-        out.append(rule("personality", "the same values as Podman's default", equals(0, value)))
+
+    # No new programs. Memory may be writable or runnable, never both, and none can be
+    # made runnable later. The folders a program can write to are mounted noexec, and
+    # programs in memory are refused above, so one that an attacker brings along can't
+    # run. (2 is write, 4 is run.) One way around it is left, /proc/self/mem. No filter
+    # can close that; a boot setting does: "One setting for the server itself" in
+    # deploy/README.md.
+    for use in (0, 2, 4):
+        out.append(rule("mmap", "writable or runnable, never both", bits(2, 2 | 4, use)))
+    out.append(rule("mprotect", "never makes memory runnable", bits(2, 4, 0)))
+
+    # Commands to devices. There are thousands, most of them in rarely used drivers.
+    # These two ask whether the output goes to a terminal, and how wide that is.
+    commands = [("TCGETS", 0x5401), ("TIOCGWINSZ", 0x5413)]
+    if kind == "nginx":  # don't wait; tell me when; how much is there to read?
+        commands += [("FIONREAD", 0x541B), ("FIONBIO", 0x5421), ("FIOASYNC", 0x5452)]
+    for label, command in commands:
+        out.append(rule("ioctl", label, equals(1, command)))
+    # Settings of the program itself. Left out are, for one, loading a filter of its own
+    # (22) and Go's names for pieces of memory (it carries on without them).
+    for label, option in (("PR_SET_DUMPABLE", 4), ("PR_SET_NAME", 15), ("PR_GET_NAME", 16)):
+        out.append(rule("prctl", label, equals(0, option)))
+    # Settings of an open file: 0 to 9 and "copy it" (1030). Left out are, for one,
+    # resizing a pipe (1031), a favourite for placing data in the kernel's memory. Go
+    # tries that and carries on without it.
+    for mask, command in ((~7, 0), (~1, 8), (~0, 1030)):
+        out.append(rule("fcntl", "the ordinary commands", bits(1, ALL32 & mask, command)))
+
     # Waiting and waking. Left out: the priority-inheritance operations (6 to 8 and
     # 11 to 13). Neither program uses them, and GhostLock (CVE-2026-43499) can't be
     # reached without them. 128 and 256 are flags that may be added to any.
@@ -120,28 +163,34 @@ def rules_by_argument(kind):
     if kind == "tunnel":
         out.append(rule("socket", "lists the container's own addresses", equals(0, 16), equals(2, 0)))
     else:
-        out.append(rule("socketpair", "how nginx's master talks to its workers", equals(0, 1)))
+        out.append(rule("socketpair", "how nginx's master talks to its workers", equals(0, 1), bits(1, 0xF, 1)))
 
-    # MSG_FASTOPEN would open a connection without calling connect.
+    # Sending, with no flags but "don't wait" (0x40) and "no signal" (0x4000). Among the
+    # others, MSG_FASTOPEN opens a connection without calling connect, MSG_OOB led out
+    # of a browser's sandbox (CVE-2025-38236), and MSG_ZEROCOPY lends the kernel the
+    # program's own memory.
     for name, index in (("sendto", 3), ("sendmsg", 2), ("sendmmsg", 3)):
-        out.append(rule(name, "without MSG_FASTOPEN", bits(index, 0x20000000, 0)))
+        out.append(rule(name, "without unusual flags", bits(index, ALL32 & ~0x4040, 0)))
 
     # Socket options, by level. The numbers left out are:
     groups4 = set(range(32, 50))                                # joining multicast groups
     groups6 = {17, 18, 19, 20, 21, 27, 28} | set(range(42, 49))  # the same, and anycast
+    headers4, headers6 = {4}, {6, 32, 54, 55, 57, 59}           # extra headers in every packet
+    signed = {14, 32} | set(range(38, 43))                      # signed connections, for routers
     for level, number, refused, top in (
-        # programs attached to a socket (CVE-2026-52910 is in this code)
-        ("SOL_SOCKET", 1, {26, 50, 51, 52, 68}, 128),
-        ("IP", 0, groups4, 64),
+        # programs attached to a socket (CVE-2026-52910 is in this code), and 60,
+        # SO_ZEROCOPY: see MSG_ZEROCOPY above
+        ("SOL_SOCKET", 1, {26, 50, 51, 52, 60, 68}, 128),
+        ("IP", 0, groups4 | headers4, 64),
         # 31, TCP_ULP: switches on kernel TLS (Dirty Wrap, CVE-2026-145930)
-        ("TCP", 6, {31}, 64),
+        ("TCP", 6, {31} | signed, 64),
         # 1, IPV6_ADDRFORM: turns an IPv6 socket into an IPv4 one (CVE-2026-143466)
-        ("IPv6", 41, {1, 64, 65} | groups6, 128),
+        ("IPv6", 41, {1, 64, 65} | groups6 | headers6, 128),
     ):
         for condition in all_but(2, refused, top):
             out.append(rule("setsockopt", level + " options", equals(1, number), condition))
     if kind == "tunnel":
-        for option in (1, 103, 104):  # sending and receiving several packets at once
+        for option in (103, 104):  # sending and receiving several packets at once
             out.append(rule("setsockopt", "UDP options", equals(1, 17), equals(2, option)))
     return out
 

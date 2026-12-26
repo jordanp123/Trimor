@@ -221,10 +221,21 @@ install -d -m 0700 "$CONF_DIR"   # also holds the list of keys allowed to deploy
 echo "==> Webroot / build context -> $BASE_DIR  (units use: $UNIT_PATH)"
 echo "==> From config.webswr      -> APP_UID=$APP_UID TUNNEL_UID=$TUNNEL_UID STACK_NAME=$STACK_NAME SUBPATH=$SUBPATH"
 
-# Before the units: a container whose filter file is missing doesn't start.
+# Before the units: a container whose filter file is missing doesn't start. A filter in
+# use is not replaced here, or the next restart, a server restart included, would put
+# the new one in force with nothing to check it. It waits beside the old one, as .new,
+# for the update script, which checks the container and can go back.
 echo "==> System-call filters     -> $CONF_DIR"
+WAITING=""
 for f in nginx tunnel; do
-  install -m 0644 "$SCRIPT_DIR/seccomp/$f.json" "$CONF_DIR/seccomp-$f.json"
+  used="$CONF_DIR/seccomp-$f.json"
+  rm -f "$used.new"
+  if [ ! -s "$used" ]; then
+    install -m 0644 "$SCRIPT_DIR/seccomp/$f.json" "$used"
+  elif ! cmp -s "$SCRIPT_DIR/seccomp/$f.json" "$used"; then
+    install -m 0644 "$SCRIPT_DIR/seccomp/$f.json" "$used.new"
+    WAITING="$WAITING $f"
+  fi
 done
 
 echo "==> Quadlet units           -> $QUADLET_DIR"
@@ -256,16 +267,24 @@ if [ -x /usr/libexec/podman/quadlet ]; then
   fi
 fi
 
+FILTER_NOTE=""
+[ -z "$WAITING" ] || FILTER_NOTE="
+New system-call filters are waiting (for:$WAITING). Have you tried them on this host?
+       $SCRIPT_DIR/seccomp/try.sh
+The next nightly run puts them in force, checks that both containers still work, and
+goes back to the old ones if not. To do that now instead:
+       systemctl --user start webswr-update.service
+"
 cat <<EOF
 
 Installed. Units build from: $BASE_DIR
 (Move or re-clone later? Just re-run this script from the new copy.)
 
-Already running? Changed settings take effect when the containers restart. Do it
-while you can watch, because the nightly job can put back an older image but not
-older settings:
+Already running? Nothing has been restarted. Changed units take effect with the next
+restart, which the nightly job does anyway. It can put back an older image but not
+older units, so if this changed one, restart the containers while you can watch:
        systemctl --user restart webswr-website webswr-cloudflared
-
+$FILTER_NOTE
 Next steps (rootless, run as this user):
 
   1. Create the tunnel-token secret once. From an existing Docker deployment:

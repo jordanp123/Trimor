@@ -17,9 +17,9 @@
 # build the new image before pruning anything -- any failure aborts (set -e) and
 # the running containers keep serving last-known-good. Each container then has to
 # prove that it works on its new image; if it can't, the last image that did is
-# put back (see "going live" below). The braces make bash parse the whole file
-# before executing any of it, so the cp below replacing this script mid-run can't
-# corrupt this run.
+# put back (see "going live" below), and so is its system-call filter if that is
+# new. The braces make bash parse the whole file before executing any of it, so the
+# cp below replacing this script mid-run can't corrupt this run.
 #
 # Differences from the Docker variant, all consequences of being rootless:
 #   * no setpriv privilege drop and no chowns -- the whole script already runs
@@ -40,6 +40,10 @@ TUNNEL_IMAGE="docker.io/cloudflare/cloudflared:latest"
 # The last image of each that was seen to work.
 SITE_GOOD="localhost/webswr-website:last-good"
 TUNNEL_GOOD="localhost/webswr-cloudflared:last-good"
+# The system-call filters, where the units look for them. Only install.sh brings new
+# ones, and it leaves those beside the ones in use, as FILTER.new.
+SITE_FILTER="$HOME/.config/webswr/seccomp-nginx.json"
+TUNNEL_FILTER="$HOME/.config/webswr/seccomp-tunnel.json"
 # Podman secret holding the Cloudflare tunnel token (see the cloudflared unit).
 SECRET_NAME="webswr-tunnel-token"
 
@@ -319,26 +323,29 @@ print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
 # runs both scripts start to finish through every failure handled here.
 #
 # Why: a new image can start and still not work. It may crash a second later,
-# never reach Cloudflare, or need a system call that the filters in
-# deploy/seccomp/ refuse. So each container has to prove itself on its new image.
-# If it can't, the last image that worked is put back and the run fails.
+# never reach Cloudflare, or need a system call that its filter (deploy/seccomp/)
+# refuses. A new filter can go wrong in the same ways. So each container has to
+# prove itself on whatever is new. If it can't, the last image and filter that
+# worked are put back and the run fails.
 #
 # "Part" below means one of the two containers, by the name systemd or compose
 # knows it under. The script itself supplies start_part, part_id (prints the ID of
-# its running container) and show_part (prints its latest messages).
+# its running container), show_part (prints its latest messages) and CHECK_LIMITS.
 NOT_CHECKED=""
 
 # site_answers ENGINE CONTAINER -- fetch the site from a throwaway container on
 # the same internal network. It can't be done from inside nginx's own container,
-# whose filter refuses outgoing connections.
+# whose filter refuses outgoing connections. The throwaway runs the very image that
+# is on trial, so it is locked in like the rest: it runs as nobody, with little
+# memory, and CHECK_LIMITS adds the tunnel's filter, which does allow connections.
 site_answers() {
   local net image
   net="$("$1" inspect -f '{{range $name, $at := .NetworkSettings.Networks}}{{$name}} {{$at.IPAddress}}{{end}}' "$2" || true)"
   image="$("$1" inspect -f '{{.Image}}' "$2" || true)"
   case "$net" in ?*" "?*) ;; *) echo "its network address is unknown"; return 125 ;; esac
-  "$1" run --rm --network "${net% *}" --read-only --cap-drop ALL \
-    --security-opt no-new-privileges --entrypoint wget "$image" \
-    -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
+  "$1" run --rm --network "${net% *}" --user 65534:65534 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges "${CHECK_LIMITS[@]}" --memory 64m --pids-limit 64 \
+    --entrypoint wget "$image" -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
 }
 
 # tunnel_connected ENGINE CONTAINER -- cloudflared's own health check: succeeds
@@ -383,18 +390,31 @@ works() {
   return 1
 }
 
-# put_live ENGINE PART IMAGE LAST_GOOD PROBE -- start PART on IMAGE. If it doesn't
-# work there, give the name IMAGE back to LAST_GOOD, start that, and return an error.
+# put_live ENGINE PART IMAGE LAST_GOOD FILTER PROBE -- start PART on IMAGE, with the
+# system-call filter in the file FILTER. If it doesn't work, put back what it ran on
+# before, start that, and return an error: the name IMAGE goes to LAST_GOOD, and
+# FILTER.before becomes FILTER again. (FILTER.before exists only while a new filter
+# has yet to prove itself.) Both go back at once, because those two are known to
+# work together, and a site that is down shouldn't wait for a second attempt.
 put_live() {
-  if start_part "$2" && works "$1" "$2" "$5"; then return 0; fi
-  echo "!! $2 does not work on its new image. Its latest messages:" >&2
+  local back="" new="the new one does not work"
+  if start_part "$2" && works "$1" "$2" "$6"; then
+    # A filter that could not be checked has not proved itself, so it stays on trial.
+    case "$NOT_CHECKED" in *" $2 is running"*) ;; *) rm -f "$5.before" ;; esac
+    return 0
+  fi
+  echo "!! $2 does not work. Its latest messages:" >&2
   show_part "$2" >&2 || true
-  if [ -z "$4" ] || ! "$1" tag "$4" "$3"; then
+  if [ -n "$4" ] && "$1" tag "$4" "$3"; then back="image"; fi
+  if [ -s "$5.before" ] && mv -f "$5.before" "$5"; then
+    if [ -n "$back" ]; then back="image and filter" new="one of the new ones does not work"; else back="filter"; fi
+  fi
+  if [ -z "$back" ]; then
     echo "FATAL: $2 does not work, and there is no earlier image to go back to" >&2
-  elif start_part "$2" && works "$1" "$2" "$5"; then
-    echo "FATAL: $2 is running again on the last image that worked; the new one does not work" >&2
+  elif start_part "$2" && works "$1" "$2" "$6"; then
+    echo "FATAL: $2 is running again on the last $back that worked; $new" >&2
   else
-    echo "FATAL: $2 does not work on the earlier image either, so the image is not the cause -- look at its settings, its filter and the network" >&2
+    echo "FATAL: $2 does not work on the earlier $back either, so that is not the cause -- look at its settings and the network" >&2
   fi
   return 1
 }
@@ -454,6 +474,19 @@ start_part() {
 }
 part_id() { podman ps -q --no-trunc --filter "label=PODMAN_SYSTEMD_UNIT=$1"; }
 show_part() { systemctl --user --no-pager --lines=20 status "$1"; }
+# Podman gives a read-only container writable folders unless told not to.
+CHECK_LIMITS=(--read-only-tmpfs=false --security-opt "seccomp=$TUNNEL_FILTER")
+
+# bring_in FILTER -- put a new filter in place, just before the container restarts with
+# it. That happens here and nowhere else, because only here is the container checked
+# and the old filter put back if need be. A link and a rename, so that there is a
+# complete file at every moment, whatever interrupts this.
+bring_in() {
+  [ -s "$1.new" ] || return 0
+  if [ -s "$1" ] && [ ! -e "$1.before" ]; then ln "$1" "$1.before"; fi
+  mv -f "$1.new" "$1"
+  echo "going live with a new system-call filter: $1"
+}
 
 # The two last-good names move only after a new image has passed, so even a failed
 # night followed by a reboot (which builds the site afresh) can't leave them on a
@@ -472,12 +505,14 @@ podman pull "$TUNNEL_IMAGE"
 podman build --pull --network=none --cap-drop=ALL --build-arg SUBPATH="$SUBPATH" -t "$IMAGE_TAG" "$BASE"
 systemctl --user daemon-reload
 
-# The site first. If it had to go back to its last good image, the run ends here
+# The site first. If it had to go back to what it ran on before, the run ends here
 # and the tunnel is left alone.
-put_live podman "$SITE_UNIT" "$IMAGE_TAG" "$SITE_GOOD" site_answers
+bring_in "$SITE_FILTER"
+put_live podman "$SITE_UNIT" "$IMAGE_TAG" "$SITE_GOOD" "$SITE_FILTER" site_answers
 podman tag "$IMAGE_TAG" "$SITE_GOOD"
 TUNNEL_OK=yes
-put_live podman "$TUNNEL_UNIT" "$TUNNEL_IMAGE" "$TUNNEL_GOOD" tunnel_connected || TUNNEL_OK=no
+bring_in "$TUNNEL_FILTER"
+put_live podman "$TUNNEL_UNIT" "$TUNNEL_IMAGE" "$TUNNEL_GOOD" "$TUNNEL_FILTER" tunnel_connected || TUNNEL_OK=no
 if [ "$TUNNEL_OK" = yes ]; then podman tag "$TUNNEL_IMAGE" "$TUNNEL_GOOD"; fi
 
 # Forensic record: what exactly is deployed right now (git commit + image ids).

@@ -2,11 +2,12 @@
 # The nightly run, start to finish: both update scripts, as they are, in a
 # throwaway home, with stand-ins for podman, docker, systemctl and the clock.
 #
-# What it proves: a new image that doesn't start, dies, keeps restarting, doesn't
-# answer or never reaches Cloudflare is replaced by the last one that worked; the
-# log then ends in ABORTED, never in OK; and nothing is thrown away before the
-# containers have proved themselves. The podman script is put in place by the real
-# install.sh, so this also checks that every unit finds its filter file.
+# What it proves: a new image or system-call filter that keeps a container from
+# starting, staying up, answering or reaching Cloudflare is replaced by the last one
+# that worked; the log then ends in ABORTED, never in OK; and nothing is thrown away
+# before the containers have proved themselves. The podman script is put in place by
+# the real install.sh, so this also checks that every unit finds its filter file, and
+# that a new filter waits there until the script can check it.
 #
 # What it can't prove: that the real podman and docker behave like the stand-ins.
 # Those refuse any command they don't know, so a new one has to be added here.
@@ -32,6 +33,8 @@ mkdir -p "$T/bin" "$T/up/tools" "$T/up/js" "$T/up/data" "$T/up/css" "$T/up/tests
 #                  dies (after 7 s), loops (restarts every 4 s), mute (runs but
 #                  doesn't work), blind (the check can't be run)
 #   parts/PART     "CONTAINER IMAGE STARTED" of what is running
+#   filters/PART   the first line of the filter it was started with. In a real filter
+#                  that is "{". One of the words above breaks the container that way.
 #   crashed/PART   systemd won't start it again until reset-failed
 #   calls, odd     every command; every command no stand-in knows
 cat > "$T/bin/lib" <<'SH'
@@ -47,17 +50,28 @@ image() { # NAME-OR-ID -> sets id; fails if there is no such image
   if [ -f "$W/images/$1" ]; then id=$1; else file "$1"; [ -f "$W/names/$f" ] && read -r id < "$W/names/$f"; fi
 }
 point() { file "$1"; echo "$2" > "$W/names/$f"; }
+filter_file() { # PART -> sets f, the file its filter is read from
+  case "$me" in docker) f="$HOME/webswr/deploy/seccomp/" ;; *) f="$HOME/.config/webswr/seccomp-" ;; esac
+  case "$1" in *cloudflare*) f="${f}tunnel.json" ;; *) f="${f}nginx.json" ;; esac
+}
+behaviour() { # PART -> sets behaves: what its image does, unless its filter breaks it
+  read -r behaves < "$W/images/$id"; read -r filter < "$W/filters/$1"
+  case "$filter" in late|nostart|dies|loops|mute|blind) behaves=$filter ;; esac
+}
 start() { # PART NAME
   image "$2" || { echo "Error: $2: image not known" >&2; return 125; }
   rm -f "$W/parts/$1"
-  read -r behaves < "$W/images/$id"
+  filter_file "$1"
+  [ -s "$f" ] || { : > "$W/crashed/$1"; echo "Error: opening seccomp profile $f failed" >&2; return 125; }
+  read -r filter < "$f"; echo "$filter" > "$W/filters/$1"
+  behaviour "$1"
   if [ "$behaves" = nostart ]; then : > "$W/crashed/$1"; echo "$1 failed to start" >&2; return 1; fi
   read -r now < "$W/clock"
   echo "c$now-$id $id $now" > "$W/parts/$1"
 }
 look() { # PART -> sets cid, id, since, age, behaves; fails if it isn't running (any more)
   [ -f "$W/parts/$1" ] || return 1
-  read -r cid id since < "$W/parts/$1"; read -r now < "$W/clock"; read -r behaves < "$W/images/$id"
+  read -r cid id since < "$W/parts/$1"; read -r now < "$W/clock"; behaviour "$1"
   age=$(( now - since ))
   case "$behaves" in
     dies) [ "$age" -lt 7 ] || { rm -f "$W/parts/$1"; : > "$W/crashed/$1"; return 1; } ;;
@@ -87,7 +101,10 @@ answer() { # what the check finds out about the part that was looked at last
 probe_site() { # PART, then the arguments of `run`
   look "$1" || { echo "container is not running"; exit 1; }
   shift
-  [ "$*" = "--rm --network webswr-backend --read-only --cap-drop ALL --security-opt no-new-privileges --entrypoint wget $id -q -T 5 -O /dev/null http://10.89.0.5:8080/webswr/" ] || odd "run $*"
+  filter_file cloudflare; limits="--security-opt seccomp=$f"
+  [ "$me" = docker ] || limits="--read-only-tmpfs=false $limits"
+  [ "$*" = "--rm --network webswr-backend --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges $limits --memory 64m --pids-limit 64 --entrypoint wget $id -q -T 5 -O /dev/null http://10.89.0.5:8080/webswr/" ] || odd "run $*"
+  [ -s "$f" ] || { echo "Error: opening seccomp profile $f failed"; exit 125; }
   answer
 }
 probe_tunnel() { # PART, then the arguments of `exec`
@@ -215,9 +232,10 @@ ok()  { echo "  ok: $1"; }
 bad() { echo "  FAIL: $1"; fails=$((fails + 1)); }
 
 echo "  -- install.sh"
-world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
+world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed" "$1/filters"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
 world "$T/install"
-if W="$T/install" HOME="$H" PATH="$T/bin:$PATH" bash "$H/webswr/Trimor/deploy/install.sh" --yes > "$T/install/out" 2>&1; then
+install_in() { W="$T/install" HOME="$1" PATH="$T/bin:$PATH" bash "$1/webswr/Trimor/deploy/install.sh" --yes > "$T/install/out" 2>&1; }
+if install_in "$H"; then
   ok "installs without errors"
 else bad "install.sh failed: $(tail -3 "$T/install/out")"; fi
 for pair in "website nginx" "cloudflared tunnel"; do
@@ -227,15 +245,33 @@ for pair in "website nginx" "cloudflared tunnel"; do
     ok "webswr-${pair% *}.container finds its filter where install.sh put it"
   else bad "webswr-${pair% *}.container: no filter, or the wrong one, at '$path'"; fi
 done
+! ls "$H"/.config/webswr/*.new >/dev/null 2>&1 || bad "a first install leaves a filter waiting"
+# Once a filter is in use, install.sh leaves it alone: a restart of the server must
+# not put a new one in force before the update script can check it.
+cp -Rp "$H" "$T/again"; C="$T/again/.config/webswr"
+echo old > "$C/seccomp-nginx.json"
+if install_in "$T/again" && [ "$(cat "$C/seccomp-nginx.json")" = old ] && [ ! -e "$C/seccomp-tunnel.json.new" ] &&
+   cmp -s "$C/seccomp-nginx.json.new" "$ROOT/deploy/seccomp/nginx.json" && grep -q 'filters are waiting (for: nginx)' "$T/install/out"; then
+  ok "a filter in use stays; the new one waits beside it, and install.sh says so"
+else bad "install.sh with a new filter: $(ls "$C"; tail -3 "$T/install/out")"; fi
+cp "$ROOT/deploy/seccomp/nginx.json" "$C/seccomp-nginx.json"
+if install_in "$T/again" && ! ls "$C"/*.new >/dev/null 2>&1 && ! grep -q waiting "$T/install/out"; then
+  ok "nothing is left waiting once the filter in use is the new one"
+else bad "install.sh without a new filter leaves: $(ls "$C")"; fi
 [ ! -s "$T/install/odd" ] || bad "install.sh ran a command the stand-ins don't know: $(cat "$T/install/odd")"
 
 # ---- scenarios ------------------------------------------------------------------
 # scenario NUMBER ENGINE "LABEL" SITE-NEW SITE-OLD TUNNEL-NEW TUNNEL-OLD \
-#   END SITE-RUNS TUNNEL-RUNS [TEXT IN THE LOG]
+#   END SITE-RUNS TUNNEL-RUNS [TEXT IN THE LOG [SITE-FILTER [TUNNEL-FILTER]]]
 # "-" as an old image: there is none yet. END: ok, warning or aborted.
+# A filter is "WORD>RESULT": there is a new one whose first line is WORD (see filters/
+# above; "fine" breaks nothing), and in the end the container runs with the `new` one,
+# with the `old` one, or with the old one while the new one is still `waiting`; or it
+# runs with the new one `on-trial`, because it couldn't be checked. Empty: no new one.
 scenario() {
-  local n="$1" engine="$2" label="$3" end="$8" site="$9" tunnel="${10}" text="${11:-}"
+  local n="$1" engine="$2" label="$3" end="$8" site="$9" tunnel="${10}" text="${11:-}" sf="${12:-}" tf="${13:-}"
   local W="$T/w$n-$engine" HOME="$T/h$n-$engine" p1 p2 n1 n2 script log rc last got want problem=""
+  local kind part spec used
   export W HOME
   world "$W"
   cp -Rp "$H" "$HOME"
@@ -249,6 +285,22 @@ scenario() {
   fi
   if [ "$5" != - ]; then echo "$5" > "$W/images/site-old"; echo site-old > "$W/names/$n1"; echo "c0-site-old site-old 0" > "$W/parts/$p1"; fi
   if [ "$7" != - ]; then echo "$7" > "$W/images/tunnel-old"; echo tunnel-old > "$W/names/$n2"; echo "c0-tunnel-old tunnel-old 0" > "$W/parts/$p2"; fi
+  filter_in_use() { if [ "$engine" = podman ]; then echo "$HOME/.config/webswr/seccomp-$1.json"; else echo "$HOME/webswr/deploy/seccomp/$1.json"; fi; }
+  [ "$engine" = podman ] || { mkdir -p "$HOME/webswr/deploy"; cp -R "$HOME/webswr/Trimor/deploy/seccomp" "$HOME/webswr/deploy/"; }
+  for spec in "nginx $p1 $sf" "tunnel $p2 $tf"; do
+    read -r kind part spec <<< "$spec"; used=$(filter_in_use "$kind")
+    if [ -n "$spec" ]; then
+      echo old > "$used"; echo "${spec%>*}" > "$HOME/webswr/Trimor/deploy/seccomp/$kind.json"
+      case "$label" in
+        *"left on trial"*) mv "$used" "$used.before"; echo "${spec%>*}" > "$used" ;;
+        *"while another is on trial"*) mv "$used" "$used.before"; echo another > "$used" ;;
+      esac
+    fi
+    head -1 "$used" > "$W/filters/$part"
+  done
+  if [ "$engine$sf$tf" != podman ] && [ "$engine" = podman ]; then
+    PATH="$T/bin:$PATH" bash "$HOME/webswr/Trimor/deploy/install.sh" --yes > "$W/install-out" 2>&1 || problem="$problem; install.sh failed"
+  fi
   case "$label" in
     *"build fails"*) : > "$W/build-fails" ;;
     *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
@@ -286,7 +338,7 @@ scenario() {
     # Always what runs in the end -- unless nothing has ever worked, or the run
     # stopped before it got that far.
     case "$label" in
-      "the site fails on the very first run"|*"fetch leaves"*) site="" tunnel="" ;;
+      "the site fails on the very first run"*|*"fetch leaves"*) site="" tunnel="" ;;
       "the tunnel fails on the very first run") tunnel="" ;;
     esac
     for got in "webswr-website $site" "webswr-cloudflared $tunnel"; do
@@ -294,6 +346,23 @@ scenario() {
       [ "$last" = "${got#* }" ] || problem="$problem; ${got% *}:last-good is '$last', not '${got#* }'"
     done
   fi
+  # Which filter is in force, which file the next start would read, and what is left over.
+  for spec in "nginx $p1 $sf" "tunnel $p2 $tf"; do
+    read -r kind part spec <<< "$spec"; used=$(filter_in_use "$kind")
+    got="$(cat "$W/filters/$part"), next $(head -1 "$used")"
+    [ ! -e "$used.new" ] || got="$got, new $(head -1 "$used.new")"
+    [ ! -e "$used.before" ] || got="$got, before $(head -1 "$used.before")"
+    last=${spec%>*}
+    case "$spec$engine" in
+      *">new"*) want="$last, next $last" ;;
+      *">old"*) want="old, next old" ;;
+      *">waitingpodman") want="old, next old, new $last" ;;
+      *">waitingdocker") want="old, next $last, before old" ;;
+      *">on-trial"*) want="$last, next $last, before old" ;;
+      *) want="{, next {" ;;
+    esac
+    [ "$got" = "$want" ] || problem="$problem; $kind filter: '$got', not '$want'"
+  done
   [ -z "$text" ] || grep -q -- "$text" "$log" || problem="$problem; the log doesn't say \"$text\""
   # The log may only call working what was seen to work.
   case "$end" in
@@ -313,12 +382,12 @@ scenario() {
 
 run_all() {
   local n=0 line engine
-  while IFS='|' read -r label sn so tn to end site tunnel text; do
+  while IFS='|' read -r label sn so tn to end site tunnel text sf tf; do
     [ -n "$label" ] || continue
     n=$((n + 1))
     for engine in podman docker; do
       case "$label$engine" in *"after a reboot"*docker) continue ;; esac
-      ( scenario "$n" "$engine" "$label" "$sn" "$so" "$tn" "$to" "$end" "$site" "$tunnel" "$text" \
+      ( scenario "$n" "$engine" "$label" "$sn" "$so" "$tn" "$to" "$end" "$site" "$tunnel" "$text" "$sf" "$tf" \
           > "$T/result-$engine-$(printf %02d "$n")" 2>&1 ) &
       running=$((running + 1))
       if [ "$running" -ge 6 ]; then wait; running=0; fi
@@ -335,7 +404,7 @@ the site doesn't start|nostart|ok|ok|ok|aborted|site-old|tunnel-old|running agai
 the site dies after a few seconds|dies|ok|ok|ok|aborted|site-old|tunnel-old|web.* is not running
 the site keeps restarting|loops|ok|ok|ok|aborted|site-old|tunnel-old|web.* keeps restarting
 the site runs but doesn't answer|mute|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: no answer
-the site's older image doesn't answer either|mute|mute|ok|ok|aborted|site-old|tunnel-old|the image is not the cause
+the site's older image doesn't answer either|mute|mute|ok|ok|aborted|site-old|tunnel-old|on the earlier image either, so that is not the cause
 the site fails on the very first run|mute|-|ok|-|aborted|site-new|none|no earlier image to go back to
 the site fails again after a reboot|mute|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
 the tunnel doesn't start|ok|ok|nostart|ok|aborted|site-new|tunnel-old|the site itself is up to date
@@ -343,11 +412,23 @@ the tunnel dies after a few seconds|ok|ok|dies|ok|aborted|site-new|tunnel-old|de
 the tunnel keeps restarting|ok|ok|loops|ok|aborted|site-new|tunnel-old|cloudflare.* keeps restarting
 the tunnel never reaches Cloudflare|ok|ok|mute|ok|aborted|site-new|tunnel-old|running again on the last image that worked
 the tunnel fails on the very first run|ok|-|mute|-|aborted|site-new|tunnel-new|no earlier image to go back to
-the tunnel's older image doesn't connect either|ok|ok|mute|mute|aborted|site-new|tunnel-old|the image is not the cause
+the tunnel's older image doesn't connect either|ok|ok|mute|mute|aborted|site-new|tunnel-old|on the earlier image either, so that is not the cause
 the site can't be checked|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: web.*could not be checked
 the tunnel can't be checked|ok|ok|blind|ok|warning|site-new|tunnel-new|WARNING: .*cloudflare.*could not be checked
 the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
 the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
+both new filters work|ok|ok|ok|ok|ok|site-new|tunnel-new|running and working|fine>new|fine>new
+the site doesn't start with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|web.* is running again on the last image and filter that worked|nostart>old|fine>waiting
+the site doesn't answer with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: no answer|mute>old
+the site's new image fails, its new filter is fine|mute|ok|ok|ok|aborted|site-old|tunnel-old|one of the new ones does not work|fine>old
+the site's older image and filter fail as well|ok|mute|ok|ok|aborted|site-old|tunnel-old|on the earlier image and filter either, so that is not the cause|mute>old
+the site fails on the very first run with a new filter|ok|-|ok|-|aborted|site-new|none|on the last filter that worked; the new one does not work|mute>old
+the site fails with a filter left on trial|ok|ok|ok|ok|aborted|site-old|tunnel-old|the last image and filter that worked|mute>old
+the site fails with a new filter while another is on trial|ok|ok|ok|ok|aborted|site-old|tunnel-old|the last image and filter that worked|mute>old
+the site can't be checked with its new filter|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: web.*could not be checked|fine>on-trial|fine>new
+the tunnel doesn't start with its new filter|ok|ok|ok|ok|aborted|site-new|tunnel-old|cloudflare.* is running again on the last image and filter that worked|fine>new|nostart>old
+the tunnel never connects with its new filter|ok|ok|ok|ok|aborted|site-new|tunnel-old|the site itself is up to date||mute>old
+the build fails while new filters wait|ok|ok|ok|ok|aborted|site-old|tunnel-old||fine>waiting|fine>waiting
 TABLE
 for engine in podman docker; do
   echo "  -- $([ "$engine" = podman ] && echo deploy/bin/webswr-update.sh || echo update.sh)"

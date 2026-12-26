@@ -5,7 +5,8 @@
 # below), build the new image before pruning anything -- any failure aborts
 # (set -e) and the running container keeps serving last-known-good. Each container
 # then has to prove that it works on its new image; if it can't, the image it ran
-# before is put back (see "going live" below).
+# before is put back (see "going live" below), and so is its system-call filter if
+# that is new.
 # The braces make bash parse the whole file before executing any of it, so the
 # cp below replacing this script mid-run can't corrupt this run.
 #
@@ -295,26 +296,29 @@ print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
 # runs both scripts start to finish through every failure handled here.
 #
 # Why: a new image can start and still not work. It may crash a second later,
-# never reach Cloudflare, or need a system call that the filters in
-# deploy/seccomp/ refuse. So each container has to prove itself on its new image.
-# If it can't, the last image that worked is put back and the run fails.
+# never reach Cloudflare, or need a system call that its filter (deploy/seccomp/)
+# refuses. A new filter can go wrong in the same ways. So each container has to
+# prove itself on whatever is new. If it can't, the last image and filter that
+# worked are put back and the run fails.
 #
 # "Part" below means one of the two containers, by the name systemd or compose
 # knows it under. The script itself supplies start_part, part_id (prints the ID of
-# its running container) and show_part (prints its latest messages).
+# its running container), show_part (prints its latest messages) and CHECK_LIMITS.
 NOT_CHECKED=""
 
 # site_answers ENGINE CONTAINER -- fetch the site from a throwaway container on
 # the same internal network. It can't be done from inside nginx's own container,
-# whose filter refuses outgoing connections.
+# whose filter refuses outgoing connections. The throwaway runs the very image that
+# is on trial, so it is locked in like the rest: it runs as nobody, with little
+# memory, and CHECK_LIMITS adds the tunnel's filter, which does allow connections.
 site_answers() {
   local net image
   net="$("$1" inspect -f '{{range $name, $at := .NetworkSettings.Networks}}{{$name}} {{$at.IPAddress}}{{end}}' "$2" || true)"
   image="$("$1" inspect -f '{{.Image}}' "$2" || true)"
   case "$net" in ?*" "?*) ;; *) echo "its network address is unknown"; return 125 ;; esac
-  "$1" run --rm --network "${net% *}" --read-only --cap-drop ALL \
-    --security-opt no-new-privileges --entrypoint wget "$image" \
-    -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
+  "$1" run --rm --network "${net% *}" --user 65534:65534 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges "${CHECK_LIMITS[@]}" --memory 64m --pids-limit 64 \
+    --entrypoint wget "$image" -q -T 5 -O /dev/null "http://${net#* }:8080/$SUBPATH/"
 }
 
 # tunnel_connected ENGINE CONTAINER -- cloudflared's own health check: succeeds
@@ -359,18 +363,31 @@ works() {
   return 1
 }
 
-# put_live ENGINE PART IMAGE LAST_GOOD PROBE -- start PART on IMAGE. If it doesn't
-# work there, give the name IMAGE back to LAST_GOOD, start that, and return an error.
+# put_live ENGINE PART IMAGE LAST_GOOD FILTER PROBE -- start PART on IMAGE, with the
+# system-call filter in the file FILTER. If it doesn't work, put back what it ran on
+# before, start that, and return an error: the name IMAGE goes to LAST_GOOD, and
+# FILTER.before becomes FILTER again. (FILTER.before exists only while a new filter
+# has yet to prove itself.) Both go back at once, because those two are known to
+# work together, and a site that is down shouldn't wait for a second attempt.
 put_live() {
-  if start_part "$2" && works "$1" "$2" "$5"; then return 0; fi
-  echo "!! $2 does not work on its new image. Its latest messages:" >&2
+  local back="" new="the new one does not work"
+  if start_part "$2" && works "$1" "$2" "$6"; then
+    # A filter that could not be checked has not proved itself, so it stays on trial.
+    case "$NOT_CHECKED" in *" $2 is running"*) ;; *) rm -f "$5.before" ;; esac
+    return 0
+  fi
+  echo "!! $2 does not work. Its latest messages:" >&2
   show_part "$2" >&2 || true
-  if [ -z "$4" ] || ! "$1" tag "$4" "$3"; then
+  if [ -n "$4" ] && "$1" tag "$4" "$3"; then back="image"; fi
+  if [ -s "$5.before" ] && mv -f "$5.before" "$5"; then
+    if [ -n "$back" ]; then back="image and filter" new="one of the new ones does not work"; else back="filter"; fi
+  fi
+  if [ -z "$back" ]; then
     echo "FATAL: $2 does not work, and there is no earlier image to go back to" >&2
-  elif start_part "$2" && works "$1" "$2" "$5"; then
-    echo "FATAL: $2 is running again on the last image that worked; the new one does not work" >&2
+  elif start_part "$2" && works "$1" "$2" "$6"; then
+    echo "FATAL: $2 is running again on the last $back that worked; $new" >&2
   else
-    echo "FATAL: $2 does not work on the earlier image either, so the image is not the cause -- look at its settings, its filter and the network" >&2
+    echo "FATAL: $2 does not work on the earlier $back either, so that is not the cause -- look at its settings and the network" >&2
   fi
   return 1
 }
@@ -382,6 +399,15 @@ check_signers "$SIGNERS"
 sync_verified_checkout "$REPO_URL" "$CHECKOUT" "$SIGNERS"
 
 cd "$BASE"
+# Compose reads the system-call filters from the webroot, so the copy below puts a
+# changed one in place. Set the one in use aside until the new one has proved itself
+# (see "going live" above).
+for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do
+  if [ -s "$f" ] && ! cmp -s "$f" "$CHECKOUT_DIR/$f"; then
+    echo "this run brings a new system-call filter: $f"
+    [ -e "$f.before" ] || mv "$f" "$f.before"
+  fi
+done
 rm -rf css data index.html js tools tests
 cp -r "$CHECKOUT_DIR"/* "$BASE/"
 cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
@@ -445,6 +471,9 @@ chown -R root:root "$CHECKOUT_DIR"
 start_part() { docker compose up -d --force-recreate "$1"; }
 part_id() { docker compose ps -q "$1"; }
 show_part() { docker compose logs --no-color --tail 20 "$1"; }
+SITE_FILTER="$BASE/deploy/seccomp/nginx.json"
+TUNNEL_FILTER="$BASE/deploy/seccomp/tunnel.json"
+CHECK_LIMITS=(--security-opt "seccomp=$TUNNEL_FILTER")
 
 # The image to go back to is the one each container runs now. Kept by ID: the pull
 # and the build give its name to the new image, and a second name of its own would
@@ -458,11 +487,11 @@ TUNNEL_IMAGE="$(docker compose config --images cloudflare_tunnel)"
 docker compose pull
 docker compose build --pull
 
-# The site first. If it had to go back to its earlier image, the run ends here and
-# the tunnel is left alone.
-put_live docker website "$SITE_IMAGE" "$SITE_GOOD" site_answers
+# The site first. If it had to go back to what it ran on before, the run ends here
+# and the tunnel is left alone.
+put_live docker website "$SITE_IMAGE" "$SITE_GOOD" "$SITE_FILTER" site_answers
 TUNNEL_OK=yes
-put_live docker cloudflare_tunnel "$TUNNEL_IMAGE" "$TUNNEL_GOOD" tunnel_connected || TUNNEL_OK=no
+put_live docker cloudflare_tunnel "$TUNNEL_IMAGE" "$TUNNEL_GOOD" "$TUNNEL_FILTER" tunnel_connected || TUNNEL_OK=no
 
 # Forensic record: what exactly is deployed right now (git commit + the image
 # ids the containers were created from). With the start/OK banners this makes
