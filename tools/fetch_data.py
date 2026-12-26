@@ -17,10 +17,10 @@ Sources
 
 2. Robert Shiller's monthly workbook (shillerdata.com, ie_data.xls; see
    shiller.py) -- CPI-U (all items, NSA, as published by the BLS), monthly, for
-   calendar-year (Dec->Dec) inflation; and January prices, December dividend
-   yields and January 10-year yields for the 1871-1927 reconstruction. Until
-   November 2026 these came from multpl.com, which republished this workbook and
-   then went offline.
+   calendar-year (Dec->Dec) inflation; and January prices, each year's dividends
+   and January 10-year yields for the 1871-1927 reconstruction. Until November
+   2026 these came from multpl.com, which republished this workbook and then went
+   offline.
 
 3. The BLS's own API -- the newest CPI-U months, to confirm Shiller's newest
    December and to cross-check recent inflation (optional; never blocks).
@@ -255,20 +255,29 @@ def dec_dec_inflation(dec):
 
 
 def extension_inputs(wb):
-    """The yearly inputs build_extension() and crosscheck() take, from the same
-    months multpl's yearly tables held (checked cell by cell against its last
-    downloads before the switch):
+    """The yearly inputs build_extension() and crosscheck() take:
       price, cpi, tnx -- JANUARY of each year, where the year's holding starts;
-      dyield          -- D/P in DECEMBER of the same year (multpl's yield rows
-                         were dated Dec 31): the year's dividends per dollar of
-                         the year-end price.
+      dividend        -- what the index paid during the year, in the same units as
+                         its price. Shiller's column is a 12-month total, so the
+                         calendar year's is the one in DECEMBER.
     Only final months are used; the reconstruction never reaches the newest rows.
     """
     final = set(shiller.final_months(wb))
-    jan = lambda s: {y: v for (y, m), v in s.items() if m == 1 and (y, m) in final}
-    dyield = {y: d / wb["price"][(y, m)] * 100.0
-              for (y, m), d in wb["dividend"].items() if m == 12 and (y, m) in final}
-    return jan(wb["price"]), dyield, jan(wb["cpi"]), jan(wb["gs10"])
+    of = lambda s, month: {y: v for (y, m), v in s.items() if m == month and (y, m) in final}
+    return of(wb["price"], 1), of(wb["dividend"], 12), of(wb["cpi"], 1), of(wb["gs10"], 1)
+
+
+def stock_total_return(p0, p1, dividend):
+    """1-year total return of a share bought at p0, worth p1 a year later, that paid
+    `dividend` on the way: the definition behind Damodaran's figures too.
+
+    The dividend is measured against p0, the money put in. Until December 2026 this
+    added the December dividend YIELD, which is measured against the price at the
+    END of the year. After a fall the same dividend is a bigger share of that price,
+    so bad years looked better than they were (1917: -14.5% instead of -17.5%) and
+    good ones worse, and the period grew by 7.9% a year instead of 7.8%.
+    """
+    return (p1 + dividend) / p0 - 1
 
 
 def bond_total_return(y0, y1, maturity=10):
@@ -282,19 +291,19 @@ def bond_total_return(y0, y1, maturity=10):
     return price_end + y0 - 1  # bought at par(1), received coupon y0, sold at price_end
 
 
-def build_extension(price, dyield, cpi, tnx):
+def build_extension(price, dividend, cpi, tnx):
     """Nominal annual stock/bond returns + inflation for EXT_FIRST..EXT_LAST."""
     ext = {"stocks": {}, "bonds": {}, "inflation": {}}
     for y in range(EXT_FIRST, EXT_LAST + 1):
-        if any(d.get(y) is None or d.get(y + 1) is None for d in (price, cpi, tnx)) or dyield.get(y) is None:
+        if any(d.get(y) is None or d.get(y + 1) is None for d in (price, cpi, tnx)) or dividend.get(y) is None:
             sys.exit(f"FATAL: missing extension data near {y}")
-        ext["stocks"][y] = round(price[y + 1] / price[y] - 1 + dyield[y] / 100.0, 6)
+        ext["stocks"][y] = round(stock_total_return(price[y], price[y + 1], dividend[y]), 6)
         ext["bonds"][y] = round(bond_total_return(tnx[y] / 100.0, tnx[y + 1] / 100.0), 6)
         ext["inflation"][y] = round(cpi[y + 1] / cpi[y] - 1, 6)
     return ext
 
 
-def crosscheck(price, dyield, cpi, tnx, years, series, infl):
+def crosscheck(price, dividend, cpi, tnx, years, series, infl):
     """Guard: the SAME reconstruction must approximate Damodaran on overlap years.
     If the workbook ever changes units or meaning, this fails loudly instead of
     shipping junk. (Loosely: it compares January-to-January approximations with
@@ -304,7 +313,7 @@ def crosscheck(price, dyield, cpi, tnx, years, series, infl):
         if y not in years or y + 1 not in price:
             continue
         i = years.index(y)
-        errs["stocks"].append(abs(price[y + 1] / price[y] - 1 + dyield[y] / 100.0 - series["stocks"][i]))
+        errs["stocks"].append(abs(stock_total_return(price[y], price[y + 1], dividend[y]) - series["stocks"][i]))
         errs["bonds"].append(abs(bond_total_return(tnx[y] / 100.0, tnx[y + 1] / 100.0) - series["bonds"][i]))
         errs["inflation"].append(abs(cpi[y + 1] / cpi[y] - 1 - infl[y]))
     bounds = {"stocks": 0.05, "bonds": 0.04, "inflation": 0.01}  # mean-abs-error tolerances
@@ -631,8 +640,8 @@ def emit(years, series, inflation, validation=None, shiller_url=None):
                                    "workbook; BLS CPI-U, all items, NSA; Dec->Dec; recent years "
                                    "cross-checked against the BLS API)",
                 "pre_1928": (shiller_url or shiller.PAGE_URL) + "  (Robert Shiller's monthly workbook; "
-                            "stocks = January price change + December dividend yield, bonds from the "
-                            "January 10-yr yield, inflation from January CPI)",
+                            "stocks = January price change plus the year's dividends, both over the "
+                            "January price; bonds from the January 10-yr yield, inflation from January CPI)",
             },
             "note": ("Annual nominal TOTAL returns (decimals; 0.10 = +10%). "
                      f"{EXT_FIRST}-{EXT_LAST} reconstructed from Shiller data (annual approximation, "
@@ -713,11 +722,11 @@ def main():
         series28[k] = [series28[k][i] for i in keep]
 
     print(f"Pre-1928 extension ({EXT_FIRST}-{EXT_LAST}) from the same workbook...")
-    price, dyield, cpi_jan, tnx = extension_inputs(wb)
+    price, dividend, cpi_jan, tnx = extension_inputs(wb)
 
     print("Cross-check (reconstruction vs Damodaran on overlap years):")
-    crosscheck(price, dyield, cpi_jan, tnx, years28, series28, infl_cpi)
-    ext = build_extension(price, dyield, cpi_jan, tnx)
+    crosscheck(price, dividend, cpi_jan, tnx, years28, series28, infl_cpi)
+    ext = build_extension(price, dividend, cpi_jan, tnx)
 
     # Merge eras into full 1871-onward arrays (null pre-1928 for assets we can't reconstruct).
     ext_yrs = list(range(EXT_FIRST, EXT_LAST + 1))

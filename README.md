@@ -158,11 +158,12 @@ Sources (all public):
   from **BLS** CPI-U (Dec→Dec), read from Robert Shiller's monthly workbook
   and cross-checked against the BLS's own API.
 - **1871–1927** — reconstructed from **Robert Shiller’s** monthly workbook (the
-  January-to-January S&P price change plus that year's December dividend yield
-  → stock total return; the January 10-yr yield → a par-bond total return;
-  January CPI → inflation). This pre-1928 span is an **annual approximation**
-  and covers stocks, bonds and inflation only — gold/cash/corporates/real-estate/
-  small-cap begin in 1928, so an allocation that uses them limits cycles to 1928+.
+  January-to-January S&P price change plus the dividends paid during the year,
+  both measured against the starting price → stock total return; the January
+  10-yr yield → a par-bond total return; January CPI → inflation). This
+  pre-1928 span is an **annual approximation** and covers stocks, bonds and
+  inflation only — gold/cash/corporates/real-estate/small-cap begin in 1928, so
+  an allocation that uses them limits cycles to 1928+.
 - **CAPE** — Shiller's monthly price, earnings and CPI, checked against his
   own published CAPE (`tools/fetch_cape.py`), plus Big ERN's published
   adjusted CAPE when it is fresh and agrees.
@@ -175,6 +176,13 @@ same workbook and then went offline; the switch reproduced every shipped value
 to within multpl's two-decimal rounding. His newest few months are provisional
 (CPI he has estimated before the BLS publishes it), so a December counts toward
 inflation only once three newer months exist or the BLS confirms the figure.
+
+The 1871–1927 stock returns were corrected in December 2026. They used to add the
+December dividend *yield*, which measures the dividends against the price at the
+end of the year instead of the money put in at its start. That made bad years
+look better than they were (1917: −14.5% instead of −17.5%) and good years a
+little worse; over the whole period stocks now grow by 7.8% a year instead of
+7.9%.
 
 The pipeline re-validates the reconstruction against Damodaran on overlapping
 years on every run and refuses to emit data if a source’s format drifts, so you

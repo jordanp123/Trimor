@@ -164,15 +164,28 @@ infl = fd.dec_dec_inflation({2024: 100.0, 2025: 103.0, 2026: 104.03})
 check(infl == {2025: 0.03, 2026: 0.01}, "Dec->Dec inflation from consecutive Decembers")
 
 w = shiller.from_cells(sheet(last=(2027, 1)))     # December 2026 and January 2027 are provisional
-w["price"][(1917, 1)], w["price"][(1917, 12)], w["dividend"][(1917, 12)] = 9.57, 6.80, 0.69
-w["dividend"][(1917, 1)], w["cpi"][(1917, 1)], w["gs10"][(1917, 1)] = 0.57, 12.8, 4.05
-price, dyield, cpi_jan, tnx = fd.extension_inputs(w)
+w["price"][(1917, 1)], w["price"][(1917, 12)], w["price"][(1918, 1)] = 9.57, 6.80, 7.21
+w["dividend"][(1917, 1)], w["dividend"][(1917, 12)] = 0.57, 0.69
+w["cpi"][(1917, 1)], w["gs10"][(1917, 1)] = 12.8, 4.05
+price, dividend, cpi_jan, tnx = fd.extension_inputs(w)
 check(price[1917] == 9.57 and cpi_jan[1917] == 12.8 and tnx[1917] == 4.05,
       "the reconstruction takes January price, CPI and 10-year yield")
-check(abs(dyield[1917] - 0.69 / 6.80 * 100) < 1e-9,
-      "...and the DECEMBER dividend yield of the same year (what multpl's yearly table held)")
-check(2025 in dyield and 2026 not in dyield and 2026 in price and 2027 not in price,
+check(dividend[1917] == 0.69, "...and what the index paid in that year: the 12-month total in DECEMBER's row")
+check(2025 in dividend and 2026 not in dividend and 2026 in price and 2027 not in price,
       "...never from the provisional newest rows")
+
+
+print("== a year's stock return is measured against the money put in ==")
+# Until December 2026 the dividend was divided by the price at the END of the year,
+# which made bad years look better than they were: 1917 came out at -14.5%.
+check(abs(fd.stock_total_return(100.0, 50.0, 5.0) - -0.45) < 1e-12,
+      "a share that halves and pays 5 on 100 lost 45% (dividing by the year-end price made it 40%)")
+check(abs(fd.stock_total_return(100.0, 200.0, 5.0) - 1.05) < 1e-12, "...one that doubles and pays 5 made 105%")
+check(fd.build_extension(price, dividend, cpi_jan, tnx)["stocks"][1917] == -0.174504,
+      "1917 by hand: bought at 9.57, paid 0.69, worth 7.21 a year later: 7.90 / 9.57 = -17.4504%")
+with open(os.path.join(os.path.dirname(HERE), "data", "market-data.json"), encoding="utf-8") as fh:
+    doc_s = json.load(fh)
+check(doc_s["stocks"][doc_s["years"].index(1917)] == -0.174504, "...and that is what the committed data carries for 1917")
 
 
 print("== history already shipped must come out the same ==")

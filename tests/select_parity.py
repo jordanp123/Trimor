@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The choice fields a share link can set must agree between index.html and ui.js,
-and so must the strategies that a spending floor and ceiling count for.
+and so must the strategies that a spending floor and ceiling count for, and the
+measured figures that the Help text and a note under the results both quote.
 
 ui.js resets any value outside SELECT_OPTIONS to the field's default, because a
 value a <select> doesn't offer used to leave it blank while the run quietly used
@@ -69,6 +70,15 @@ shown = {name: [set(re.findall(r"\bstrat-(\w+)", re.match(r'<div class="([^"]*)"
 check(used and all(where == [used] for where in shown.values()),
       "the spending floor and ceiling count where they are on show (%s)" % ", ".join(sorted(used)))
 check(used <= set(lists.get("strategy", [])), "and those are all strategies the page offers")
+
+# How much one more year can raise a success rate is measured once (tests/test_core.js
+# pins it) and quoted twice: in the note under the results and in the Help text.
+note = {name: (safe, worst) for name, safe, worst in
+        re.findall(r"^\s+(vpw|guyton): \{ why: .*, safe: (\d+), worst: (\d+) \},$", ui, re.M)}
+said = re.search(r"up to about (\d+) points higher \(VPW with a floor\) or (\d+) \(Guyton-Klinger\) where success "
+                 r"was 90% or more, and up to about (\d+) points \(VPW with a floor\) or (\d+) \(Guyton-Klinger\)", html)
+check(said is not None and note == {"vpw": (said[1], said[3]), "guyton": (said[2], said[4])},
+      "the note under the results and the Help text quote the same length effect (%s)" % note)
 
 print("\nSELECT PARITY: " + ("all checks passed" if not fails else "%d FAILED" % len(fails)))
 sys.exit(1 if fails else 0)

@@ -1175,7 +1175,7 @@
   // share of what it still holds. Only these may take the income headline that
   // says the plan "cuts your income rather than running dry". Guyton is NOT
   // here -- it has no such guarantee and fails outright in bad sequences
-  // (measured: $80k on $1M ran out in 52 of 126 cycles).
+  // (measured at 75/25 over 30 years: $80k on $1M ran out in 67 of 126 cycles).
   const SELF_LIMITING = ["percent", "vpw", "cape"];
 
   // Strategies whose yearly draw is a function of the PLAN LENGTH, not just of
@@ -1185,18 +1185,17 @@
   // being tested -- which is why success rates across lengths are only roughly
   // comparable, and why a longer plan can occasionally score slightly higher.
   // `worst`: the largest rise in success rate measured from adding ONE year to
-  // a plan; `safe`: the same where both lengths score 90% or more. Measured over
-  // 10-60 year lengths, five allocations, Guyton-Klinger spending of 4-8% and
-  // VPW floors of $15k-$50k on $1M (points, rounded up; tests/test_core.js pins
-  // the worst cases). Re-measured after the final-year fix (it had been quoted
-  // as "under 2", the VPW figure alone), and again in November 2026 on data
-  // read straight from Shiller's workbook: one 53-year Guyton cycle (1877) that
-  // had passed on multpl's rounded figures fails on the unrounded ones, taking
-  // Guyton's worst rise from 10.6 to 11.5 points, and a finer grid found a
-  // 5.1-point rise among 90%+ Guyton plans that a single shared "about 3" missed.
+  // a plan; `safe`: the same where both lengths score 90% or more. In points,
+  // rounded up. Measured in December 2026, after the 1871-1927 stock returns were
+  // corrected, over 400,000 backtests on $1M: 10-60 year lengths, 21 allocations
+  // (0-100% stocks in 5% steps), Guyton-Klinger spending of 4-8% in $250 steps,
+  // and VPW floors of $15k-$50k in $500 steps at three assumed returns.
+  // tests/test_core.js pins the four worst cases. They are knife-edge plans, so
+  // they move with the data and with how finely one looks: a sweep of five
+  // allocations had found only 6 (Guyton) and 2 (VPW) for `safe`.
   const LENGTH_DEPENDENT = {
-    vpw: { why: "VPW sets each year's withdrawal from the years you have left", safe: 2, worst: 5 },
-    guyton: { why: "Guyton-Klinger stops making its capital-preservation cut inside the final 15 years", safe: 6, worst: 12 },
+    vpw: { why: "VPW sets each year's withdrawal from the years you have left", safe: 4, worst: 6 },
+    guyton: { why: "Guyton-Klinger stops making its capital-preservation cut inside the final 15 years", safe: 8, worst: 11 },
   };
 
   // Shown only when such a strategy is selected AND failures are actually
@@ -1205,9 +1204,9 @@
   //
   // What it describes is mostly the RULE, not the data: a longer plan spends
   // less each year, so start years that fail the shorter plan survive the
-  // longer one outright (measured: 861 such start-year flips for VPW with a
-  // floor and 2,643 for Guyton, against 182 and 71 that merely became
-  // "unknown" because the data ran out). The note says so, with the measured
+  // longer one outright (measured over five allocations: 9,493 such start-year
+  // flips for Guyton and 1,168 for VPW with a floor, against 414 and 584 that
+  // merely became "unknown" because the data ran out). The note says so, with the measured
   // size for the selected strategy: where success is 90%+, and where plans fail often.
   function renderHorizonNote(s) {
     const note = $("horizonNote");
@@ -1415,10 +1414,10 @@
     // the risk that actually exists: how far the income falls.
     //
     // But "it can't run out" is NOT a safe thing to assert. A spending floor
-    // forces the draw up in bad sequences and genuinely causes ruin (measured:
-    // percent+$80k floor 87 failures, VPW+$60k 54, CAPE+$60k 47), and even a
-    // floorless plan is exhausted by a large enough recurring expense (126/126
-    // with $90k/yr). So the wording below reports what the run actually DID --
+    // forces the draw up in bad sequences and genuinely causes ruin (measured at
+    // 75/25 over 30 years: 4%+$80k floor 102 failures, VPW+$60k 64, CAPE+$60k 53),
+    // and even a floorless plan is exhausted by a large enough recurring expense
+    // ($90k/yr: every cycle). So the wording below reports what the run actually DID --
     // never a claim of impossibility -- and when cycles did fail, the success
     // rate takes back the headline because running dry outranks a pay cut.
     const floor = s.spending && s.spending.incomeFloor;
@@ -1444,12 +1443,12 @@
         : pctDown(keep) + "%";
       // Bands calibrated against real plans rather than picked round: a pure
       // percentage plan halves its income in a bad sequence no matter how
-      // modest the rate (3% -> 55%, 4% -> 48%, 5% -> 41%), so those sit in
-      // amber -- a real caution, not an alarm. Red is reserved for plans that
-      // genuinely collapse (8% -> 21%), and green for ones that hold their
-      // income up, which in practice means setting a spending floor
-      // (4% + $30k floor -> 75%). Bands any tighter would paint every sane
-      // plan red, which teaches people to ignore the colour.
+      // modest the rate (at 75/25: 3% -> 53%, 4% -> 46%), so those sit in
+      // amber -- a real caution, not an alarm. Red is for plans that lose more
+      // than 60% of it: 5% only just does (39%), 8% by far (20%). Green is for
+      // ones that hold their income up, which in practice means setting a
+      // spending floor (4% + $30k floor -> 75%). Bands any tighter would paint
+      // every sane plan red, which teaches people to ignore the colour.
       $("successCard").className = "success-card " + (keep >= 0.6 ? "good" : keep >= 0.4 ? "warn" : "bad");
       let lbl = "Your leanest year in the worst 1-in-10 " + unit.replace(/s$/, "")
         + " — " + pctDown(keep) + "% of your first year"

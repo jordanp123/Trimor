@@ -742,7 +742,7 @@ function state_worst() {
   A(note.hidden === false && note.textContent.indexOf("years you have left") >= 0,
     "floored VPW explains that the length is part of the spending rule");
   A(note.textContent.indexOf("roughly comparable") >= 0 &&
-    /up to about 2 points where success is 90% or more, and up to about 5 points on plans that fail often/.test(note.textContent),
+    /up to about 4 points where success is 90% or more, and up to about 6 points on plans that fail often/.test(note.textContent),
     "...and quantifies the effect rather than just hand-waving");
 
   // Floorless VPW cannot run dry, so nothing can be reclassified: no caveat.
@@ -754,7 +754,7 @@ function state_worst() {
     "floorless VPW (which cannot fail) shows no caveat — the warning is not reflexive");
 
   // Guyton at a rate that does fail -> caveat. $55k survives every cycle at
-  // 75/25, so the gate correctly suppresses it there; $65k fails 5 of 126.
+  // 75/25, so the gate correctly suppresses it there; at $65k some fail.
   runStrat("guyton", function () { document.getElementById("initialSpend").value = "55000"; });
   A(note.hidden === true, "Guyton at a rate that never fails gets no caveat either");
   runStrat("guyton", function () { document.getElementById("initialSpend").value = "65000"; });

@@ -161,11 +161,11 @@ assert(rSafe.successRate === 1 && rSafe.lowestReal.min > 0,
   });
   // The old convention scored a plan that funded N-1 of its N years as a
   // success, so every "N-year" rate was really the (N-1)-year one. Pin the
-  // corrected figures: 25/75 at 4% is 99 of 126 (was 106), and a one-year plan
+  // corrected figures: 25/75 at 4% is 98 of 126 (was 106), and a one-year plan
   // that cannot pay for its one year fails.
   var bondHeavy = core.runHistorical(P({ allocation: { stocks: 0.25, bonds: 0.75 }, feeRate: 0.001 }), data);
-  assert(bondHeavy.succeeded === 99 && bondHeavy.total === 126,
-    "25/75 4% 30yr: 99 of 126 cycles pay for all thirty years (got " + bondHeavy.succeeded + " of " + bondHeavy.total + ")");
+  assert(bondHeavy.succeeded === 98 && bondHeavy.total === 126,
+    "25/75 4% 30yr: 98 of 126 cycles pay for all thirty years (got " + bondHeavy.succeeded + " of " + bondHeavy.total + ")");
   var oneYear = core.simulateCycle(P({ years: 1, initialValue: 30000 }), { stocks: [0.1], bonds: [0.05] }, [0.03]);
   assert(oneYear.success === false && oneYear.failedYear === 0, "a $30k portfolio cannot fund a one-year $40k plan");
   // NaN must never read as survival: every comparison with NaN is false, so a
@@ -617,30 +617,31 @@ assert(rSafe.successRate === 1 && rSafe.lowestReal.min > 0,
   // Their spending rule depends on the plan length, so a longer plan spends less
   // each year and can pass start years the shorter plan fails. The page and the
   // Help text quote how large that gets, per strategy, rounded up (ui.js
-  // LENGTH_DEPENDENT): VPW with a floor "about 5" points where plans fail often
-  // and "about 2" where success is 90%+; Guyton-Klinger "about 12" and "about 6".
+  // LENGTH_DEPENDENT): VPW with a floor "about 6" points where plans fail often
+  // and "about 4" where success is 90%+; Guyton-Klinger "about 11" and "about 8".
   // These are the worst cases of the sweep those numbers came from (10-60 years,
-  // five allocations, Guyton 4-8% in $2.5k steps, VPW floors $15k-$50k). Each
-  // window is (quote - 1, quote]: if the data moves a worst case outside it, the
-  // quoted figure has to be re-measured, not left to rot.
+  // 21 allocations, Guyton 4-8% in $250 steps, VPW floors $15k-$50k in $500
+  // steps). Each window is (quote - 1, quote]: if the data moves a worst case
+  // outside it, the quoted figure has to be re-measured, not left to rot.
   (function () {
-    function rate(a, sp, N) { return core.runHistorical(P({ years: N, allocation: a, feeRate: 0.001, spending: sp }), data).successRate * 100; }
-    var gk = { strategy: "guyton", initial: 60000, guard: 0.2, gkAdjust: 0.1 }, b = { stocks: 0.25, bonds: 0.75 };
-    var gRise = rate(b, gk, 54) - rate(b, gk, 53);
-    assert(gRise > 11 && gRise <= 12, "Guyton worst case: a 54-year plan scores about 12 points above a 53-year one (+" + gRise.toFixed(1) + ")");
-    var vp = { strategy: "vpw", vpwReturn: 0.05, floor: 30000 }, h = { stocks: 0.5, bonds: 0.5 };
-    var vRise = rate(h, vp, 44) - rate(h, vp, 43);
-    assert(vRise > 4 && vRise <= 5, "VPW+floor worst case: 44 years scores up to about 5 points above 43 (+" + vRise.toFixed(1) + ")");
-    var gk65 = { strategy: "guyton", initial: 65000, guard: 0.2, gkAdjust: 0.1 };
-    var gSafe = rate(h, gk65, 60) - rate(h, gk65, 59);
-    assert(gSafe > 5 && gSafe <= 6 && rate(h, gk65, 59) >= 90,
-      "Guyton where success is 90%+: the worst rise found is about 6 points (+" + gSafe.toFixed(1) + ")");
-    var vSafe = rate({ stocks: 0.75, bonds: 0.25 }, vp, 59) - rate({ stocks: 0.75, bonds: 0.25 }, vp, 58);
-    assert(vSafe > 1 && vSafe <= 2 && rate({ stocks: 0.75, bonds: 0.25 }, vp, 58) >= 90,
-      "VPW where success is 90%+: the worst rise found is about 2 points (+" + vSafe.toFixed(1) + ")");
+    function rate(stocks, sp, N) {
+      return core.runHistorical(P({ years: N, allocation: { stocks: stocks, bonds: 1 - stocks }, feeRate: 0.001, spending: sp }), data).successRate * 100;
+    }
+    // What an N-year plan scores above the same plan one year shorter.
+    function rise(stocks, sp, N) { var from = rate(stocks, sp, N - 1); return { from: from, d: rate(stocks, sp, N) - from }; }
+    function gk(initial) { return { strategy: "guyton", initial: initial, guard: 0.2, gkAdjust: 0.1 }; }
+    function vpw(floor) { return { strategy: "vpw", vpwReturn: 0.05, floor: floor }; }
+    var g = rise(0.35, gk(73250), 55), v = rise(0.65, vpw(48000), 53);
+    assert(g.d > 10 && g.d <= 11, "Guyton worst case: a 55-year plan scores about 11 points above a 54-year one (+" + g.d.toFixed(1) + ")");
+    assert(v.d > 5 && v.d <= 6, "VPW+floor worst case: 53 years scores up to about 6 points above 52 (+" + v.d.toFixed(1) + ")");
+    var gs = rise(0.2, gk(55000), 48), vs = rise(0.5, vpw(23000), 42);
+    assert(gs.d > 7 && gs.d <= 8 && gs.from >= 90,
+      "Guyton where success is 90%+: the worst rise found is about 8 points (+" + gs.d.toFixed(1) + ")");
+    assert(vs.d > 3 && vs.d <= 4 && vs.from >= 90,
+      "VPW+floor where success is 90%+: the worst rise found is about 4 points (+" + vs.d.toFixed(1) + ")");
     // The strategies whose draw depends only on the balance never do this.
     var prev = 101, rises = 0;
-    for (var N = 20; N <= 60; N += 2) { var x = rate(b, { strategy: "constant", initial: 45000 }, N); if (x > prev + 1e-9) rises++; prev = x; }
+    for (var N = 20; N <= 60; N += 2) { var x = rate(0.25, { strategy: "constant", initial: 45000 }, N); if (x > prev + 1e-9) rises++; prev = x; }
     assert(rises === 0, "a constant-dollar plan never scores higher when it is made longer");
   })();
 
