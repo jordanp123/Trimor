@@ -236,9 +236,10 @@ first, and the tunnel is left alone if the site fails. What to know about it:
 - The container that asks the site for a page is thrown away afterwards. It runs the
   image on trial, so it is locked in like the others: no privileges, nothing to
   write to, little memory, the tunnel's filter, and 30 seconds to finish.
-- **Restarting the server** builds the site's image again (from the nginx image
-  already there), and nothing checks it at that point. After a failed night, find
-  the cause before you restart the server, or start the updater right after it.
+- **Restarting the server** starts the images that are in use, or after a failed night
+  the last ones that worked. Nothing is built or downloaded, so it doesn't need Docker
+  Hub. Only if there is no site image at all, as on a first install, does the site's
+  unit build one, which nothing checks.
 - If the check itself can't be run, the new image stays, and the log says
   `WARNING … could not be checked`. A new filter then stays on trial: until a check
   succeeds, a later run can still go back to the old one.
@@ -264,6 +265,12 @@ A commit by itself never changes the installed script, units or filters. When on
 changes anything in `deploy/`, re-run `install.sh` once that commit has been
 deployed. If it changed a unit, restart the containers while you can watch. If it
 changed a filter, [try it first](#try-them-then-switch-them-on).
+
+**Undoing a commit** works the same way: revert it, sign and push that, and let the
+nightly job bring it. If it touched `deploy/`, re-run `install.sh` afterwards. The
+installed script uses `tools/set_apart.py` and `tools/only_data.py` from the checkout, so
+after undoing the commits that added those, every run ends in `ABORTED` until you have
+re-run `install.sh`. The site stays up meanwhile.
 
 ### The data download is set apart
 
@@ -813,10 +820,12 @@ that only their owner can read the update logs (0600), for the same reason.
   that. They touch only containers whose unit has that line, so you can still use
   them for others under the same account.
 - **The `.build` unit** exists so a cold `systemctl --user start
-  webswr-website.service` works without a manual build. The updater rebuilds the
-  same tag with `--pull` each morning, which is what keeps the nginx base image
-  patched for as long as upstream keeps rebuilding it (the updater warns when
-  that stops — see [The daily refresh](#the-daily-refresh)).
+  webswr-website.service` works without a manual build. Once there is an image it does
+  nothing (systemd calls it "skipped"), so a restart of the site doesn't pick up changed
+  files: run the updater for that. The updater rebuilds the same tag with `--pull` each
+  morning, which is what keeps the nginx base image patched for as long as upstream keeps
+  rebuilding it (the updater warns when that stops — see
+  [The daily refresh](#the-daily-refresh)).
 - **SELinux** (Fedora/RHEL): these units mount no host volumes, so the usual
   `:z`/`:Z` relabeling issue does not arise.
 - **Rootful Podman** works too: put the units in `/etc/containers/systemd/`, use

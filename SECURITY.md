@@ -272,7 +272,8 @@ network, and in `INPUT` for the server itself.
 and a new one can start and still not work, as can a program with a new filter. So
 each container has to stay up on it and do its job (the site answers, the tunnel
 reports a connection) within a minute. Otherwise the last image and filter that
-worked are put back and the run ends in `ABORTED`. The container that asks the site
+worked are put back and the run ends in `ABORTED`. A restart of the server starts the
+images that passed, and builds or downloads nothing. The container that asks the site
 for a page runs the image on trial, so it is locked in like the others and gets 30
 seconds. `tests/update_run_test.sh` runs both update scripts from start to finish
 through more than 30 situations, with stand-ins for Podman and Docker.

@@ -185,6 +185,13 @@ case "$*" in
   "--user reset-failed "*) shift 2; for u in "$@"; do rm -f "$W/crashed/$u"; done ;;
   "--user restart webswr-website.service"|"--user restart webswr-cloudflared.service")
     look "$3" || :   # let it crash first, if its time has come
+    case "$3" in *website*) # its unit needs webswr-website.build's, so that one always goes first
+      unit="$HOME/.config/containers/systemd/webswr-website.build"; condition=$(sed -n 's/^ExecCondition=//p' "$unit")
+      if [ -z "$condition" ] || eval "$condition"; then
+        echo "start-up build" >> "$W/calls"; [ -f "$W/images/site-new" ] || echo ok > "$W/images/site-new"
+        point localhost/webswr-website:latest site-new
+      fi ;;
+    esac
     [ ! -f "$W/crashed/$3" ] || { echo "$3: Start request repeated too quickly." >&2; exit 1; }
     case "$3" in *website*) start "$3" localhost/webswr-website:latest ;; *) start "$3" docker.io/cloudflare/cloudflared:latest ;; esac ;;
   "--user --no-pager --lines=20 status "*) messages "$5"; exit 3 ;;
@@ -217,7 +224,12 @@ case "$*" in
   *) odd "$@" ;;
 esac
 SH
-printf '#!/bin/sh\nread -r now < "$W/clock"; echo $(( now + $1 )) > "$W/clock"\n' > "$T/bin/sleep"
+cat > "$T/bin/sleep" <<'SH'
+#!/bin/sh
+read -r now < "$W/clock"; echo $(( now + $1 )) > "$W/clock"
+# With "$W/cut-off", the script is ended the first time it waits for a container.
+if [ -e "$W/cut-off" ]; then rm "$W/cut-off"; kill -TERM "$PPID"; fi
+SH
 # No check here takes any time, so this one only says that there is a limit.
 cat > "$T/bin/timeout" <<'SH'
 #!/bin/sh
@@ -331,6 +343,20 @@ if install_in "$T/again" && ! ls "$C"/*.new >/dev/null 2>&1 && ! grep -q waiting
 else bad "install.sh without a new filter leaves: $(ls "$C")"; fi
 [ ! -s "$T/install/odd" ] || bad "install.sh ran a command the stand-ins don't know: $(cat "$T/install/odd")"
 
+# A restart of the server starts the site without the nightly job. That must not need
+# Docker Hub, or start an image that nobody has checked.
+echo "  -- a restart of the server"
+start_site() { W="$T/install" HOME="$H" PATH="$T/bin:$PATH" systemctl --user restart webswr-website.service > "$T/install/out" 2>&1; }
+runs_now() { read -r _ id _ < "$T/install/parts/webswr-website.service"; echo "$id"; }
+echo ok > "$T/install/images/site-checked"; echo site-checked > "$T/install/names/localhost_webswr-website:latest"
+if start_site && [ "$(runs_now)" = site-checked ] && ! grep -q "start-up build" "$T/install/calls"; then
+  ok "the site starts on the image that is there, and nothing is built"
+else bad "with an image there, a start runs $(runs_now): $(tail -3 "$T/install/out")"; fi
+rm "$T/install/names/localhost_webswr-website:latest"
+if start_site && [ "$(runs_now)" = site-new ] && grep -q "start-up build" "$T/install/calls"; then
+  ok "without one, as on a first install, a start builds it"
+else bad "with no image, a start runs $(runs_now): $(tail -3 "$T/install/out")"; fi
+
 # ---- the time limit, for real ---------------------------------------------------
 # The check itself, with 1 second instead of 30 and the real `timeout`, on an engine
 # whose container never ends and doesn't listen when asked to.
@@ -363,7 +389,8 @@ fi
 # ---- scenarios ------------------------------------------------------------------
 # scenario NUMBER ENGINE "LABEL" SITE-NEW SITE-OLD TUNNEL-NEW TUNNEL-OLD \
 #   END SITE-RUNS TUNNEL-RUNS [TEXT IN THE LOG [SITE-FILTER [TUNNEL-FILTER]]]
-# "-" as an old image: there is none yet. END: ok, warning or aborted.
+# "-" as an old image: there is none yet. END: ok, warning, aborted or nothing (the log
+# has no last line, because the script was ended from outside).
 # A filter is "WORD>RESULT": there is a new one whose first line is WORD (see filters/
 # above; "fine" breaks nothing), and in the end the container runs with the `new` one,
 # with the `old` one, or with the old one while the new one is still `waiting`; or it
@@ -371,7 +398,7 @@ fi
 scenario() {
   local n="$1" engine="$2" label="$3" end="$8" site="$9" tunnel="${10}" text="${11:-}" sf="${12:-}" tf="${13:-}"
   local W="$T/w$n-$engine" HOME="$T/h$n-$engine" p1 p2 n1 n2 script log rc last got want problem=""
-  local kind part spec used
+  local kind part spec used next
   export W HOME
   world "$W"
   cp -Rp "$H" "$HOME"
@@ -405,11 +432,12 @@ scenario() {
     *"build fails"*) : > "$W/build-fails" ;;
     *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
     *"fetch brings a program"*) : > "$W/fetch-code" ;;
+    *"is cut off"*) : > "$W/cut-off" ;;
     *"fetch swaps a file"*) : > "$W/fetch-swap" ;;
     *"fetch gets no process space"*) : > "$W/no-space" ;;
     *"fetch can't be set apart"*) echo no-id > "$W/apart" ;;
     *"fetch could read the keys"*) echo can-read > "$W/apart" ;;
-    *"after a reboot"*) # the start-up build has already replaced the good image by a bad one
+    *"after a build by hand"*) # which has already replaced the good image by a bad one
       echo mute > "$W/images/site-boot"; echo site-boot > "$W/names/$n1"; echo "c0-site-boot site-boot 0" > "$W/parts/$p1"
       echo site-old > "$W/names/localhost_webswr-website:last-good" ;;
   esac
@@ -418,31 +446,39 @@ scenario() {
   # Podman's script is started the way systemd does it: in UTF-8, where some tools refuse
   # bytes that are not text, and without the signal that ends a program when nobody reads
   # what it writes. Docker's is started the way cron does it.
-  ( unset LANG LC_CTYPE; export LC_ALL=C
-    if [ "$engine" = podman ]; then trap '' PIPE; unset LC_ALL; export LC_CTYPE="$UTF8"; fi
-    PATH="$T/bin:$PATH" exec /bin/bash "$script" ) > "$W/out" 2>&1; rc=$?
+  # (The outer redirection hides bash's own remark about the run that is cut off.)
+  { ( unset LANG LC_CTYPE; export LC_ALL=C
+      if [ "$engine" = podman ]; then trap '' PIPE; unset LC_ALL; export LC_CTYPE="$UTF8"; fi
+      PATH="$T/bin:$PATH" exec /bin/bash "$script" ) > "$W/out" 2>&1; rc=$?; } 2> /dev/null
   log="$HOME/webswr/update.log"
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # the log is written by a separate `tee`
     last=$(tail -1 "$log" 2>/dev/null); case "$last" in "=== OK"*|"=== ABORTED"*) break ;; esac; sleep 0.1
   done
   case "$last" in
-    "=== OK "*"with a WARNING"*) got=warning ;; "=== OK "*) got=ok ;; "=== ABORTED"*) got=aborted ;; *) got="nothing ($last)" ;;
+    "=== OK "*"with a WARNING"*) got=warning ;; "=== OK "*) got=ok ;; "=== ABORTED"*) got=aborted ;; *) got=nothing ;;
   esac
   runs() { me=$engine; [ -f "$W/parts/$1" ] && { read -r _ id _ < "$W/parts/$1"; echo "$id"; } || echo none; }
 
-  [ "$got" = "$end" ] || problem="$problem; the log ends with $got, not $end"
-  if [ "$end" = aborted ]; then [ "$rc" -ne 0 ] || problem="$problem; exit code 0"; else [ "$rc" -eq 0 ] || problem="$problem; exit code $rc"; fi
+  [ "$got" = "$end" ] || problem="$problem; the log ends with $got ($last), not $end"
+  if [ "$end" = aborted ] || [ "$end" = nothing ]; then [ "$rc" -ne 0 ] || problem="$problem; exit code 0"; else [ "$rc" -eq 0 ] || problem="$problem; exit code $rc"; fi
   [ "$(runs "$p1")" = "$site" ] || problem="$problem; the site runs $(runs "$p1"), not $site"
   [ "$(runs "$p2")" = "$tunnel" ] || problem="$problem; the tunnel runs $(runs "$p2"), not $tunnel"
-  # A name must never be left on an image that was turned down, or lost.
-  if [ "$site" != none ] && [ -f "$W/parts/$p1" ] && [ "$(cat "$W/names/$n1" 2>/dev/null)" != "$site" ]; then
-    case "$label" in *"build fails"*|*"data fetch"*) ;; *) problem="$problem; its name points at '$(cat "$W/names/$n1" 2>/dev/null)'" ;; esac
-  fi
-  if [ "$end" = aborted ]; then
+  # A name must never be left on an image that was turned down, or lost. Under podman a
+  # restart of the server goes by these names, so there they must not be on an image that
+  # was pulled or built but not checked either, whatever ended the run.
+  case "$label" in *"is cut off"*) site=site-old ;; esac
+  for spec in "site $site $n1" "tunnel $tunnel $n2"; do
+    read -r kind part used <<< "$spec"; next=$(cat "$W/names/$used" 2>/dev/null)
+    [ "$part" != none ] && [ "$next" != "$part" ] || continue
+    case "$engine$kind$end$label" in
+      dockertunnelaborted*|dockersiteaborted*"build fails"*) ;;
+      *) problem="$problem; the name of the $kind's image points at '$next', not $part" ;;
+    esac
+  done
+  if [ "$end" = aborted ] || [ "$end" = nothing ]; then
     ! grep -q prune "$W/calls" || problem="$problem; pruned after a failure"
   else
     grep -q "system prune" "$W/calls" || problem="$problem; never pruned"
-    [ "$(cat "$W/names/$n2" 2>/dev/null)" = "$tunnel" ] || problem="$problem; the tunnel's name is lost"
   fi
   if [ "$engine" = podman ]; then
     # Always what runs in the end -- unless nothing has ever worked, or the run
@@ -477,7 +513,7 @@ scenario() {
   # The log may only call working what was seen to work.
   case "$end" in
     ok) want=2 ;; warning) want=1 ;;
-    *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"data fetch"*|"the tunnel's older"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
+    *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"data fetch"*|"the tunnel's older"*|*"is cut off"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
   esac
   got=$(grep -c "^[a-z_.-]*: running and working$" "$log")
   [ -z "$want" ] || [ "$got" -eq "$want" ] || problem="$problem; $got parts are called working, not $want"
@@ -485,7 +521,7 @@ scenario() {
   [ "$(grep -c "ABORTED" "$log")" -le 1 ] || problem="$problem; ABORTED is logged more than once"
   # Whatever a container prints: it can't pass for a line of the job's own, act on the
   # terminal that shows the log, or fill it.
-  [ "$(grep -c '^=== ' "$log")" -eq 2 ] || problem="$problem; more lines than the first and the last look like those"
+  [ "$(grep -c '^=== ' "$log")" -eq "$([ "$end" = nothing ] && echo 1 || echo 2)" ] || problem="$problem; more lines than the first and the last look like those"
   ! LC_ALL=C grep -q '[^[:print:][:blank:]]' "$log" || problem="$problem; control characters in the log"
   [ "$(wc -c < "$log")" -lt 20000 ] || problem="$problem; the log is $(wc -c < "$log") bytes long"
   [ -z "$(ls "$W/checks")" ] || problem="$problem; a container that checks the site is left behind"
@@ -502,7 +538,7 @@ run_all() {
     [ -n "$label" ] || continue
     n=$((n + 1))
     for engine in podman docker; do
-      case "$label$engine" in *"after a reboot"*docker|*"be set apart"*docker|*"read the keys"*docker) continue ;; esac
+      case "$label$engine" in *"after a build by hand"*docker|*"is cut off"*docker|*"be set apart"*docker|*"read the keys"*docker) continue ;; esac
       ( scenario "$n" "$engine" "$label" "$sn" "$so" "$tn" "$to" "$end" "$site" "$tunnel" "$text" "$sf" "$tf" \
           > "$T/result-$engine-$(printf %02d "$n")" 2>&1 ) &
       running=$((running + 1))
@@ -525,7 +561,7 @@ the site's check never ends|hangs|ok|ok|ok|aborted|site-old|tunnel-old|running b
 the site forges the log|forges|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: .*=== OK 2026-01-01
 the site's older image doesn't answer either|mute|mute|ok|ok|aborted|site-old|tunnel-old|on the earlier image either, so that is not the cause
 the site fails on the very first run|mute|-|ok|-|aborted|site-new|none|no earlier image to go back to
-the site fails again after a reboot|mute|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
+the site fails again after a build by hand|mute|ok|ok|ok|aborted|site-old|tunnel-old|running again on the last image that worked
 the tunnel doesn't start|ok|ok|nostart|ok|aborted|site-new|tunnel-old|the site itself is up to date
 the tunnel dies after a few seconds|ok|ok|dies|ok|aborted|site-new|tunnel-old|deployed commit
 the tunnel keeps restarting|ok|ok|loops|ok|aborted|site-new|tunnel-old|cloudflare.* keeps restarting
@@ -537,6 +573,7 @@ the tunnel's older image doesn't connect either|ok|ok|mute|mute|aborted|site-new
 the site can't be checked|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: web.*could not be checked
 the tunnel can't be checked|ok|ok|blind|ok|warning|site-new|tunnel-new|WARNING: .*cloudflare.*could not be checked
 the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
+the run is cut off while the new site is being checked|ok|ok|ok|ok|nothing|site-new|tunnel-old|
 the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
 the data fetch brings a program along|ok|ok|ok|ok|aborted|site-old|tunnel-old|holds something other than data
 the data fetch swaps a file while they are copied back|ok|ok|ok|ok|aborted|site-old|tunnel-old|cape-data.js holds something other than data

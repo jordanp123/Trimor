@@ -8,8 +8,9 @@ Wants=network-online.target
 
 [Container]
 ContainerName=WebSWR
-# Refers to webswr-website.build, which tags localhost/webswr-website:latest.
-# webswr-update.sh rebuilds that tag, so a restart picks up the new image.
+# Refers to webswr-website.build, which makes localhost/webswr-website:latest if there is
+# no such image yet. webswr-update.sh gives that name to the image it has just built, or
+# to the last good one, so a restart picks that up.
 Image=webswr-website.build
 Network=webswr-backend.network
 # Compose also resolved this container as "website" (the service name); keep

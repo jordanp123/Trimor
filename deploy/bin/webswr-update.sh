@@ -488,9 +488,16 @@ fi
 FETCHDIR="$(mktemp -d "${TMPDIR:-/tmp}/webswr-fetch.XXXXXX")"
 # end_apart -- end whatever still runs under that ID. (pkill says 1 if nothing did.)
 end_apart() { podman unshare pkill -KILL -U "$APART_ID" || [ $? -eq 1 ]; }
+# names_back -- a restart of the server starts whatever the two names below point at. If
+# this run stops after an image has been pulled or built, but before it has proved itself,
+# they go back to the last ones that did. (After a run that went well, they are the same.)
+names_back() {
+  podman tag "$SITE_GOOD" "$IMAGE_TAG" 2>/dev/null || true
+  podman tag "$TUNNEL_GOOD" "$TUNNEL_IMAGE" 2>/dev/null || true
+}
 # However this run ends, nothing of the download stays behind. What it wrote belongs
 # to the other ID, so Podman has to remove it.
-trap 'end_apart || true; podman unshare rm -rf "$FETCHDIR" || true' EXIT
+trap 'end_apart || true; podman unshare rm -rf "$FETCHDIR" || true; names_back' EXIT
 
 # apart COMMAND... -- run COMMAND under that ID, with no privileges, no way to gain
 # any, and none of this script's environment. Once it ends, so has all it started.
@@ -579,10 +586,9 @@ bring_in() {
   echo "going live with a new system-call filter: $1"
 }
 
-# The two last-good names move only after a new image has passed, so even a failed
-# night followed by a reboot (which builds the site afresh) can't leave them on a
-# bad one. Until the first such run there is no last-good image, and the one in
-# use now takes its place. (A fresh install has neither yet.)
+# The two last-good names move only after a new image has passed, so nothing can leave
+# them on a bad one. Until the first such run there is no last-good image, and the one
+# in use now takes its place. (A fresh install has neither yet.)
 podman image exists "$SITE_GOOD" || podman tag "$IMAGE_TAG" "$SITE_GOOD" 2>/dev/null || true
 podman image exists "$TUNNEL_GOOD" || podman tag "$TUNNEL_IMAGE" "$TUNNEL_GOOD" 2>/dev/null || true
 

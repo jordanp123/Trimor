@@ -18,8 +18,10 @@ else is a failure.
 import ipaddress
 import os
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 fails = []
@@ -44,9 +46,10 @@ ACCEPTED_DIFFS = """
     content arrives via COPY at build time.
   - the tunnel token is a podman secret rather than .env.
   - which image to go back to: podman marks the last one that worked with a
-    "last-good" name, because a reboot rebuilds the site on its own. Compose
-    never does that, so it goes back to what was running; a second name would not
-    survive docker's prune anyway.
+    "last-good" name, and puts the usual name back on it, because that name is
+    what a restart of the server starts. Compose starts the same containers again,
+    so it goes back to what was running; a second name would not survive docker's
+    prune anyway.
   - podman reads the system-call filters from ~/.config/webswr, where install.sh
     leaves a new one waiting for the next update run; compose reads them from the
     webroot, so there they come with the (signed) checkout. Either way the run
@@ -199,6 +202,20 @@ check(re.search(r"^    build:\n(?:      .*\n)*?      network: none\n", site_c, r
 check(val(build_q, "PodmanArgs") == ["--cap-drop=ALL"]
       and re.search(r"^podman build [^\n]*--cap-drop=ALL ", read("deploy", "bin", "webswr-update.sh"), re.M),
       "podman builds without capabilities, in the nightly job and at start-up")
+# The site's unit needs the build's, so without a condition every start of the site, a
+# restart of the server or a roll-back to the last good image included, would build it
+# again first: from Docker Hub's image of that moment, if it can be reached at all.
+asked = val(build_q, "ExecCondition")
+with tempfile.TemporaryDirectory() as fake:
+    with open(os.path.join(fake, "podman"), "w") as fh:
+        fh.write('#!/bin/sh\necho "$*" > "$0.asked"\nexit "$THERE"\n')
+    os.chmod(fh.name, 0o755)
+    builds = [subprocess.call(shlex.split(asked[0]), env={"PATH": fake + ":/usr/bin:/bin", "THERE": there}) == 0
+              for there in ("0", "1")] if len(asked) == 1 else []
+    about = open(fh.name + ".asked").read() if builds else ""
+check(builds == [False, True] and about == "image exists %s\n" % val(build_q, "ImageTag")[0]
+      and '\nIMAGE_TAG="%s"' % val(build_q, "ImageTag")[0] in read("deploy", "bin", "webswr-update.sh"),
+      "a start of the site builds it only if there is no image yet")
 
 print("\n== network topology ==")
 back_q = quadlet(("deploy", "quadlet", "webswr-backend.network"))
