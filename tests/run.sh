@@ -56,6 +56,13 @@ echo "== data files hold nothing but data =="
 if python3 "$DIR/tests/only_data_test.py"; then :; else fail=1; fi
 echo ""
 
+# The download that makes those files must leave nothing running and be unable to make
+# namespaces. Tries that for real as root or with podman; without either, only that the
+# download is then refused.
+echo "== the data download's own process space =="
+if python3 "$DIR/tests/set_apart_test.py"; then :; else fail=1; fi
+echo ""
+
 # The stdlib .xls reader the data pipeline uses for its Shiller cross-check.
 echo "== xls reader (OLE2 + BIFF8) =="
 if python3 "$DIR/tools/test_xls.py"; then :; else fail=1; fi

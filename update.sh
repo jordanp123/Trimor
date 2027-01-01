@@ -457,34 +457,49 @@ cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 # and root copies back exactly the three expected output files afterwards.
 # Net effect: the fetch UID can't even SEE the webroot -- stronger isolation
 # than running them in place would give.
+# They also get a process space of their own (tools/set_apart.py, the checkout's signed
+# copy), so nothing they start outlives them, and they can't make themselves root of a
+# namespace to get at more of the kernel.
+apart() {
+  python3 -I "$CHECKOUT/tools/set_apart.py" "$FETCH_UID" \
+    setpriv --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups \
+    --no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep "$@"
+}
 FETCHDIR="$(mktemp -d /tmp/webswr-fetch.XXXXXX)"
 trap 'rm -rf "$FETCHDIR"' EXIT
-cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/"
-rm -rf "$FETCHDIR/tools/.cache" # always fetch fresh; no stale cache in the sandbox
-mkdir -p "$FETCHDIR/js"
-chown -R "$FETCH_UID:$FETCH_UID" "$FETCHDIR"
-cd "$FETCHDIR/tools"
-setpriv --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups --no-new-privs python3 fetch_data.py --refresh
-setpriv --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups --no-new-privs python3 fetch_cape.py --refresh
-# No fetch-UID stragglers may outlive the fetch (a compromised fetcher could
-# fork and try to race the copy-back below).
-pkill -U "$FETCH_UID" 2>/dev/null || true
-# Copy back ONLY the expected outputs, refusing symlinks -- root must never
-# dereference a link planted by the (untrusted) fetch stage into a file that
-# would then be served publicly.
+mkdir -p "$FETCHDIR/run/js"
+cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/"
+rm -rf "$FETCHDIR/run/tools/.cache" # always fetch fresh; no stale cache in the sandbox
+chmod 711 "$FETCHDIR"               # may be passed through, but not listed or changed
+chmod 700 "$FETCHDIR/run"
+chown -R "$FETCH_UID:$FETCH_UID" "$FETCHDIR/run"
+cd "$FETCHDIR/run/tools"
+apart python3 fetch_data.py --refresh
+apart python3 fetch_cape.py --refresh
+
+# >>> copying the data back ---------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh: deploy_parity.py
+# compares the two copies.
+#
+# Take only the files expected, and never a link: nothing the download did may lead to
+# another file being published. What gets checked, and then published, is a copy in a
+# folder that the download can't enter, so it is the same file both times.
 cd "$BASE"
+mkdir -m 700 "$FETCHDIR/out" "$FETCHDIR/out/js" "$FETCHDIR/out/data"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  if [ -h "$FETCHDIR/$f" ] || [ ! -f "$FETCHDIR/$f" ]; then
+  if [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$FETCHDIR/out/$f"; fi
+  if [ -h "$FETCHDIR/out/$f" ] || [ ! -f "$FETCHDIR/out/$f" ]; then
     echo "FATAL: fetch output $f is missing or not a regular file" >&2
     false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
 done
 # The two .js files run in every visitor's browser, so they must hold data and nothing
 # else. (This is the checkout's own, signed copy of the check.)
-python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR"
+python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/out"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  cp "$FETCHDIR/$f" "$BASE/$f"
+  cp "$FETCHDIR/out/$f" "$BASE/$f"
 done
+# <<< copying the data back ---------------------------------------------------
 
 cd "$BASE"
 chown -R "$APP_UID:$APP_UID" ./*   # match the website container's user (config.webswr)

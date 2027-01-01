@@ -211,15 +211,19 @@ signed, unsigned and foreign-signed commits. Setup: "Signed commits" in
 
 **The data download is set apart.** The download scripts parse what other people's
 servers send, so a flaw in that parsing must not open up the rest. Both update
-scripts run them under a user ID that owns only a throwaway folder (`FETCH_UID`
-under Docker, one of the account's spare container IDs under Podman), without
-privileges. It can't read the tunnel token or change the list of trusted keys or the
-update script. The Podman script checks that before it downloads anything, and stops
-if it isn't so. Two of the resulting files run as scripts in every visitor's browser,
-so `tools/only_data.py` refuses them unless they are comments, one assignment of plain
-JSON and, for the CAPE file, one fixed line. What is left: that ID can still use the
-network, and false but plausible numbers are for the history and range checks above to
-catch. `tests/only_data_test.py` and `tests/update_run_test.sh` cover this.
+scripts run them under a user ID that owns only a throwaway folder (`FETCH_UID` under
+Docker, one of the account's spare container IDs under Podman), without privileges.
+It can't read the tunnel token or change the list of trusted keys or the update
+script. The Podman script checks that before it downloads anything, and stops if it
+isn't so. The download also gets a process space of its own (`tools/set_apart.py`):
+nothing it starts can outlive it and change the files later, and it can't make
+namespaces, which many kernel break-outs need. Two of the resulting files run as
+scripts in every visitor's browser, so `tools/only_data.py` refuses them unless they
+are comments, one assignment of plain JSON and, for the CAPE file, one fixed line. It
+checks the copies that are then published, which the download can't reach. What is
+left: that ID can still use the network, and false but plausible numbers are for the
+history and range checks above to catch. `tests/only_data_test.py`,
+`tests/set_apart_test.py` and `tests/update_run_test.sh` cover this.
 
 **A base image that stops being updated is reported.** The nightly rebuild pulls
 the nginx image afresh, but that brings security fixes only while its publisher

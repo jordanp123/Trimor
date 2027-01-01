@@ -474,9 +474,13 @@ cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 # owns nothing but the throwaway folder below. It can't read this account's private
 # files (the tunnel token, the list of trusted keys) or change anything of this
 # account's, this script included. 60000 is used by neither container.
+# They also get a process space of their own (tools/set_apart.py, the checkout's signed
+# copy), so nothing they start outlives them, and they can't make themselves root of a
+# namespace to get at more of the kernel.
 APART_ID=60000
-# Everything under that ID is ended below, so it must not be anybody else's. (-r: but
-# one that has ended already, and only waits to be cleared away, doesn't count.)
+# If this run is cut short, everything under that ID is ended, so it must not be
+# anybody else's. (-r: but one that has ended already, and only waits to be cleared
+# away, doesn't count.)
 if podman unshare pgrep -r R,S,D,T,t -U "$APART_ID" >/dev/null; then
   echo "FATAL: something of this account already runs under ID $APART_ID -- the data download needs one to itself" >&2
   false
@@ -489,10 +493,11 @@ end_apart() { podman unshare pkill -KILL -U "$APART_ID" || [ $? -eq 1 ]; }
 trap 'end_apart || true; podman unshare rm -rf "$FETCHDIR" || true' EXIT
 
 # apart COMMAND... -- run COMMAND under that ID, with no privileges, no way to gain
-# any, and none of this script's environment.
+# any, and none of this script's environment. Once it ends, so has all it started.
 apart() {
-  podman unshare setpriv --reuid="$APART_ID" --regid="$APART_ID" --clear-groups \
-    --no-new-privs --bounding-set=-all --inh-caps=-all \
+  podman unshare python3 -I "$CHECKOUT/tools/set_apart.py" "$APART_ID" \
+    setpriv --reuid="$APART_ID" --regid="$APART_ID" --clear-groups \
+    --no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep \
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$FETCHDIR/run" LC_ALL=C.UTF-8 "$@"
 }
 
@@ -507,7 +512,7 @@ cd "$FETCHDIR/run/tools"
 # Prove it before anything is downloaded. There is no falling back to a download
 # that isn't set apart: the run stops here, and the site keeps its last good build.
 if [ "$(apart id -u || true)" != "$APART_ID" ] || ! apart test -w "$FETCHDIR/run/js"; then
-  echo "FATAL: the data download could not be given a user ID of its own (podman unshare, setpriv)" >&2
+  echo "FATAL: the data download could not be given a user ID and process space of its own (podman unshare, tools/set_apart.py, setpriv)" >&2
   false
 fi
 for f in "$SIGNERS" "$HOME/.local/share/containers/storage" "$XDG_RUNTIME_DIR/bus"; do
@@ -520,24 +525,30 @@ echo "data download: set apart, under user ID $APART_ID"
 
 apart python3 fetch_data.py --refresh
 apart python3 fetch_cape.py --refresh
-# Nothing it started may live on and change the files while they are copied.
-end_apart
 
-# Copy back ONLY the expected outputs, refusing symlinks -- nothing from the
-# fetch stage may redirect a write into a file that is then served publicly.
+# >>> copying the data back ---------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh: deploy_parity.py
+# compares the two copies.
+#
+# Take only the files expected, and never a link: nothing the download did may lead to
+# another file being published. What gets checked, and then published, is a copy in a
+# folder that the download can't enter, so it is the same file both times.
 cd "$BASE"
+mkdir -m 700 "$FETCHDIR/out" "$FETCHDIR/out/js" "$FETCHDIR/out/data"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  if [ -h "$FETCHDIR/run/$f" ] || [ ! -f "$FETCHDIR/run/$f" ]; then
+  if [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$FETCHDIR/out/$f"; fi
+  if [ -h "$FETCHDIR/out/$f" ] || [ ! -f "$FETCHDIR/out/$f" ]; then
     echo "FATAL: fetch output $f is missing or not a regular file" >&2
     false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
 done
 # The two .js files run in every visitor's browser, so they must hold data and nothing
 # else. (This is the checkout's own, signed copy of the check.)
-python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/run"
+python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/out"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  cp "$FETCHDIR/run/$f" "$BASE/$f"
+  cp "$FETCHDIR/out/$f" "$BASE/$f"
 done
+# <<< copying the data back ---------------------------------------------------
 # <<< data download, set apart ------------------------------------------------
 
 # The tunnel token lives in a podman secret, so .env is not required here. Keep

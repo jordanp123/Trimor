@@ -239,6 +239,16 @@ esac
 if [ "$1 $2" = "env -i" ]; then shift 2; exec env "$@"; fi
 exec "$@"
 SH
+cat > "$T/bin/cp" <<'SH'
+#!/bin/sh
+# With "$W/fetch-swap": right after the first of the downloaded files is copied, another
+# one is swapped, as something the download left running might do.
+/bin/cp "$@" || exit
+[ -e "$W/fetch-swap" ] || exit 0
+for f in "$@"; do
+  case "$f" in */webswr-fetch.*/js/market-data.js) echo 'alert(1)' > "${f%/*}/cape-data.js"; rm "$W/fetch-swap"; exit ;; esac
+done
+SH
 for c in chown pkill; do printf '#!/bin/sh\necho "%s $*" >> "$W/calls"\n' "$c" > "$T/bin/$c"; done
 printf '#!/bin/sh\nexit 1\n' > "$T/bin/pgrep"   # nothing runs under the download's ID
 chmod +x "$T"/bin/*
@@ -259,6 +269,13 @@ import pathlib
     "self.SWR_CAPE = {};\nif (typeof self !== 'undefined' && self.SWR_DATA) self.SWR_DATA.cape = self.SWR_CAPE.capeAnnual;\n")
 PY
 cp "$ROOT/tools/only_data.py" "$T/up/tools/"
+# (The real one is run by set_apart_test.py, where the computer lets it.)
+cat > "$T/up/tools/set_apart.py" <<'PY'
+import os, sys
+if os.path.exists(os.environ["W"] + "/no-space"):
+    sys.exit("FATAL: %s could not be set apart: a stand-in's reason" % sys.argv[2])
+os.execvp(sys.argv[2], sys.argv[2:])
+PY
 touch "$T/up/js/a.js" "$T/up/css/a.css" "$T/up/data/a" "$T/up/tests/a"
 ssh-keygen -q -t ed25519 -N '' -C t -f "$T/key"
 git init -q "$T/up" && git -C "$T/up" symbolic-ref HEAD refs/heads/main && git -C "$T/up" add -A &&
@@ -388,6 +405,8 @@ scenario() {
     *"build fails"*) : > "$W/build-fails" ;;
     *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
     *"fetch brings a program"*) : > "$W/fetch-code" ;;
+    *"fetch swaps a file"*) : > "$W/fetch-swap" ;;
+    *"fetch gets no process space"*) : > "$W/no-space" ;;
     *"fetch can't be set apart"*) echo no-id > "$W/apart" ;;
     *"fetch could read the keys"*) echo can-read > "$W/apart" ;;
     *"after a reboot"*) # the start-up build has already replaced the good image by a bad one
@@ -520,7 +539,9 @@ the tunnel can't be checked|ok|ok|blind|ok|warning|site-new|tunnel-new|WARNING: 
 the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
 the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
 the data fetch brings a program along|ok|ok|ok|ok|aborted|site-old|tunnel-old|holds something other than data
-the data fetch can't be set apart|ok|ok|ok|ok|aborted|site-old|tunnel-old|could not be given a user ID of its own
+the data fetch swaps a file while they are copied back|ok|ok|ok|ok|aborted|site-old|tunnel-old|cape-data.js holds something other than data
+the data fetch gets no process space of its own|ok|ok|ok|ok|aborted|site-old|tunnel-old|setpriv could not be set apart
+the data fetch can't be set apart|ok|ok|ok|ok|aborted|site-old|tunnel-old|could not be given a user ID and process space of its own
 the data fetch could read the keys|ok|ok|ok|ok|aborted|site-old|tunnel-old|refusing to run it
 both new filters work|ok|ok|ok|ok|ok|site-new|tunnel-new|running and working|fine>new|fine>new
 the site doesn't start with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|web.* is running again on the last image and filter that worked|nostart>old|fine>waiting

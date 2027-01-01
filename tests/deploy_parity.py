@@ -223,7 +223,9 @@ for label, needle in (
     ("refuses a hostile SUBPATH", r"SUBPATH must be a plain path segment"),
     ("fetches into a throwaway staging dir", r"mktemp -d"),
     ("refuses symlinked fetch output", r"is missing or not a regular file"),
-    ("runs the fetchers under an ID of their own, unable to gain privileges", r"setpriv --reuid=\S+ --regid=\S+ --clear-groups [^#]*?--no-new-privs"),
+    ("runs the fetchers under an ID and in a process space of their own, unable to gain privileges",
+     r'python3 -I "\$CHECKOUT/tools/set_apart\.py" "\$(\w+)" \\\n *setpriv --reuid="\$\1" --regid="\$\1" --clear-groups \\\n'
+     r" *--no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep "),
 ):
     check(re.search(needle, d_sh) and re.search(needle, p_sh),
           "both scripts: %s" % label)
@@ -233,7 +235,8 @@ for label, needle in (
 # neither a comment nor a second copy can satisfy (or hide) one.
 #   - podman checks that the download is set apart before it downloads anything;
 #   - fetch_data before fetch_cape: CAPE aligns to its year axis;
-#   - the files are checked to hold only data before they are copied back;
+#   - the files are copied out of the download's reach, then checked to hold only data,
+#     and then published from that copy;
 #   - the filters in use are set aside before the new ones overwrite them (docker), or
 #     each new one goes in just before its container is checked (podman);
 #   - podman notes its last-good images before the pull and build take their names;
@@ -242,19 +245,19 @@ for label, needle in (
 #     prune can delete it (tests/base_image_age_test.sh runs that check);
 #   - nothing is pruned until both containers have proved themselves;
 #   - the age is reported beside the OK line, where it can't scroll away.
+COPY_BACK = ["  if [ -f \"$FETCHDIR/run/$f\" ]; then cp -P \"$FETCHDIR/run/$f\" \"$FETCHDIR/out/$f\"; fi\n",
+             "python3 -I \"$CHECKOUT/tools/only_data.py\" \"$FETCHDIR/out\"\n", "  cp \"$FETCHDIR/out/$f\" \"$BASE/$f\"\n"]
 ORDER = {
     "docker": (d_sh, [
         "for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do\n", "cp -r \"$CHECKOUT_DIR\"/* \"$BASE/\"\n",
-        "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_data.py",
-        "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_cape.py",
-        "python3 -I \"$CHECKOUT/tools/only_data.py\" ", "  cp \"$FETCHDIR/$f\" \"$BASE/$f\"\n",
+        "chown -R \"$FETCH_UID:$FETCH_UID\" \"$FETCHDIR/run\"\n",
+        "apart python3 fetch_data.py", "apart python3 fetch_cape.py", *COPY_BACK,
         "SITE_GOOD=", "docker compose pull\n", "docker compose build --pull\n",
         "put_live docker website ", "put_live docker cloudflare_tunnel ",
         "BASE_REPORT=\"$(base_image_report docker ", "docker system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
     "podman": (p_sh, [
         "if [ \"$(apart id -u || true)\" != \"$APART_ID\" ]", "for f in \"$SIGNERS\" ",
-        "apart python3 fetch_data.py", "apart python3 fetch_cape.py", "end_apart\n",
-        "python3 -I \"$CHECKOUT/tools/only_data.py\" ", "  cp \"$FETCHDIR/run/$f\" \"$BASE/$f\"\n",
+        "apart python3 fetch_data.py", "apart python3 fetch_cape.py", *COPY_BACK,
         "podman image exists \"$SITE_GOOD\" || podman tag \"$IMAGE_TAG\" ",
         "podman pull ", "podman build --pull ", "systemctl --user daemon-reload\n",
         "bring_in \"$SITE_FILTER\"\n", "put_live podman \"$SITE_UNIT\" ",
@@ -288,16 +291,16 @@ for label, sh in (("docker", d_sh), ("podman", p_sh)):
           and sh.index('check_signers "$SIGNERS"') < calls[0] < sh.index("rm -rf css"),
           "%s: trust list checked, then the checkout verified, before the webroot is touched" % label)
 
-# Three more pieces of shared code: the log file, the base-image age check, and the
-# part that puts an image live and goes back if it doesn't work. (update_log_test.sh
-# and base_image_age_test.sh run the first two by themselves; update_run_test.sh runs
-# all of them as part of whole runs.)
+# Four more pieces of shared code: the log file, the base-image age check, the copying
+# back of the downloaded data, and the part that puts an image live and goes back if it
+# doesn't work. (update_log_test.sh and base_image_age_test.sh run the first two by
+# themselves; update_run_test.sh runs all of them as part of whole runs.)
 def shared(sh, name):
     m = re.search(r"^# >>> %s.*?^# <<< %s[^\n]*\n" % (name, name), sh, re.M | re.S)
     return m.group(0) if m else ""
 
 
-for name in ("log file", "base-image age check", "going live"):
+for name in ("log file", "base-image age check", "copying the data back", "going live"):
     check(shared(d_sh, name) and shared(d_sh, name) == shared(p_sh, name),
           "both scripts carry the \"%s\" block, byte-identical" % name)
 check(all(re.search(r'^# <<< log file[^\n]*\n(#[^\n]*\n)*exec > >\(trap \'\' INT TERM; plain_text \| tee -a "\$LOG"\) 2>&1\n'

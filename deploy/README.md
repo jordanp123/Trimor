@@ -271,17 +271,23 @@ The download scripts read web pages and a workbook from the internet, the only
 untrusted input on this server. They therefore don't run as the deploy account but
 under a user ID of their own: number 60000 of the extra IDs that `/etc/subuid` gives
 the account for its containers, which neither container uses. That ID has no
-privileges and owns only a throwaway folder in `/tmp`.
+privileges and owns only a throwaway folder in `/tmp`. It also runs in a process space
+of its own, made by `tools/set_apart.py`: it sees no other process, and when it ends,
+the kernel ends everything it started.
 
 - **It can't reach** the tunnel token, the list of trusted keys, the update script, or
   anything else that only the deploy account may read or change.
+- **It can't make** a namespace. In one of those it would be root and reach parts of the
+  kernel that are closed to it otherwise, which many kernel break-outs need.
 - **It still can reach** the internet and your local network, and files that every user
   of the server may read.
 - **Before anything is downloaded**, the script checks that the separation works. If
   it doesn't, the run ends in `ABORTED`. It never downloads without it.
-- **Before anything is copied back**, whatever the download left running is ended, and
-  `tools/only_data.py` checks that the files hold data and nothing else. Two of them
-  run as scripts in every visitor's browser. (The Docker `update.sh` does this too.)
+- **Before anything is published**, the files are copied to a folder the download can't
+  enter, and `tools/only_data.py` checks that those copies hold data and nothing else.
+  Two of them run as scripts in every visitor's browser.
+
+The Docker `update.sh` does all this too, except for that first check.
 
 This needs no setting up, and no more IDs than the containers need already. Every run
 logs `data download: set apart, under user ID 60000`. If something is wrong, the log
@@ -289,7 +295,7 @@ can say:
 
 | Message | Meaning |
 |---|---|
-| `could not be given a user ID of its own` | `podman unshare` or `setpriv` failed. Check the account's line in `/etc/subuid` and `/etc/subgid`, and run `podman system migrate` if you changed one. |
+| `could not be given a user ID and process space of its own` | `podman unshare`, `tools/set_apart.py` or `setpriv` failed; the line above says why. Check the account's line in `/etc/subuid` and `/etc/subgid`, and run `podman system migrate` if you changed one. |
 | `chown: … Invalid argument` | The same: the account has fewer than 60000 extra IDs. |
 | `the data download could read …` | That file or a folder above it is open to other users. `chmod 750 ~` and `chmod 700 ~/.config/webswr` close them. |
 | `already runs under ID 60000` | Another container of this account uses that ID. Change `APART_ID` in `deploy/bin/webswr-update.sh`. |

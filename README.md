@@ -137,7 +137,8 @@ the other runs both update scripts from start to finish through more than 30
 situations, such as a new image that crashes, one that tries to forge the log,
 or a new filter that gets in a program's way. No test needs Podman or Docker, so
 they can't show how the real ones behave: `deploy/seccomp/try.sh` does that for
-the filters, on the server.
+the filters, on the server. (One uses Podman where it is installed: whether the
+nightly download really is cut off can't be tried without extra user IDs.)
 
 ## How the data is built
 
@@ -260,6 +261,7 @@ data/market-data.json GENERATED: same data as JSON, for diffing/audit
 tools/fetch_data.py   reproducible data pipeline (Python stdlib only)
 tools/fetch_cape.py   CAPE series + current valuation, same rules
 tools/only_data.py    refuses downloaded data files that hold anything but data
+tools/set_apart.py    gives the nightly download a process space of its own
 tools/shiller.py      finds, reads and checks Robert Shiller's workbook (via tools/xls.py)
 tests/                headless tests (engine, UI smoke, security, deployment)
 deploy/               the rootless Podman deployment, and both containers' system-call filters

@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""What tools/set_apart.py promises about the nightly data download, tried for real.
+
+That takes root, or a podman that gives this account extra user IDs; otherwise only the
+refusals can be tried, and the rest is reported as not tried. Nothing is downloaded.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "tools", "set_apart.py")
+ID = "60000"
+SETPRIV = ("setpriv", "--reuid=" + ID, "--regid=" + ID, "--clear-groups", "--no-new-privs", "--bounding-set=-all",
+           "--inh-caps=-all", "--pdeathsig=keep")  # as in both update scripts (deploy_parity.py compares them)
+LIMIT = "/proc/sys/user/max_user_namespaces"
+failed = 0
+
+
+def check(good, label, detail=""):
+    global failed
+    failed += not good
+    print("  %s: %s%s" % ("ok" if good else "FAIL", label, "" if good or not detail else " -- " + str(detail)))
+
+
+def run(*command, root=()):
+    return subprocess.run([*root, sys.executable, "-I", TOOL, *command], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+
+
+def python(code, root, *args):
+    return run(ID, *SETPRIV, sys.executable, "-I", "-c", code, *args, root=root)
+
+
+for args in ((), (ID,), ("0", "echo", "ran"), ("nobody", "echo", "ran"), ("-1", "echo", "ran")):
+    r = run(*args)
+    check(r.returncode != 0 and "usage" in r.stderr and "ran" not in r.stdout, "refused: set_apart.py %s" % " ".join(args), r)
+if not hasattr(os, "geteuid") or os.geteuid() != 0:
+    r = run(ID, "echo", "ran")
+    check(r.returncode != 0 and "ran" not in r.stdout and "could not be set apart" in r.stderr,
+          "without the right to set it apart, the command isn't run at all", r)
+
+if os.path.exists(LIMIT) and os.geteuid() == 0:
+    root = ()
+else:
+    root = ("podman", "unshare")
+    if not (os.path.exists(LIMIT) and shutil.which("podman") and shutil.which("setpriv") and
+            subprocess.run([*root, *SETPRIV, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0):
+        root = None
+if root is None:
+    print("  --: this account can't hand out user IDs here (no root, no podman), so the rest can't be tried")
+else:
+    with open(LIMIT) as fh:
+        before = fh.read()
+    r = python("""
+import ctypes, os
+print(os.getuid(), os.getgid(), os.getgroups())
+print(os.getpid(), os.getsid(0), [p for p in os.listdir("/proc") if p.isdigit()])
+print([line.split()[1] for line in open("/proc/self/status") if line.startswith(("Cap", "NoNewPrivs"))])
+libc = ctypes.CDLL(None, use_errno=True)
+for flags in (0x10000000, 0x10000000 | 0x40000000, 0x40000000, 0x20000):
+    print(libc.unshare(flags), end=" ")
+try:
+    open("%s", "w")
+except OSError as e:
+    print(type(e).__name__)
+raise SystemExit(7)
+""" % LIMIT, root)
+    out = r.stdout.splitlines() + [""] * 4
+    check(r.returncode == 7, "the command's own exit code comes through", r)
+    check(out[0] == "%s %s [%s]" % (ID, ID, ID) or out[0] == "%s %s []" % (ID, ID), "it runs under the ID it was given", out[0])
+    check(out[1] == "1 1 ['1']", "it sees no process but itself, and has no hold on the terminal", out[1])
+    check(out[2] == str(["0" * 16] * 5 + ["1"]), "it has no privileges and can gain none", out[2])
+    check(out[3] == "-1 -1 -1 -1 PermissionError", "it can't make a namespace, or lift the limit that stops it", out[3])
+    with open(LIMIT) as fh:
+        check(fh.read() == before, "everybody else's limit stays as it was")
+
+    # What a hijacked download would do: leave something behind that changes its process
+    # ID all the time, belongs to no session, and acts once the download has ended.
+    with tempfile.TemporaryDirectory() as d:
+        os.chmod(d, 0o777)
+        leave = """
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    end = time.time() + 1.5
+    while time.time() < end:
+        if os.fork():
+            os._exit(0)
+    open(sys.argv[1], "w").close()
+    os._exit(0)
+time.sleep(0.2)
+"""
+        late = os.path.join(d, "late")
+        r = python(leave, root, late)
+        time.sleep(2.5)
+        check(r.returncode == 0 and not os.path.exists(late), "nothing it started outlives it", r)
+        # The same without the process space: proves that this would have been noticed.
+        subprocess.run([*root, *SETPRIV, sys.executable, "-I", "-c", leave, late], stdin=subprocess.DEVNULL)
+        time.sleep(2.5)
+        check(os.path.exists(late), "(and without set_apart.py, it does)")
+        subprocess.run([*root, "rm", "-f", late])
+
+    r = run(ID, *SETPRIV, "sh", "-c", "kill -TERM 1; echo going on; exec /no/such/command", root=root)
+    check(r.returncode == 127 and r.stdout == "going on\n", "a command that fails is a failure", r)
+
+print("SET APART: all checks passed" if not failed else "SET APART: %d FAILED" % failed)
+sys.exit(1 if failed else 0)
