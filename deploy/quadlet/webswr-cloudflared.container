@@ -1,5 +1,5 @@
 # Cloudflare tunnel sidecar. Joins BOTH networks: backend (to reach nginx) and
-# egress (to reach the Cloudflare edge). nginx itself never touches egress.
+# outbound (to reach the Cloudflare edge). nginx itself never touches outbound.
 # deploy/install.sh rewrites ContainerName / User / Group from config.webswr.
 [Unit]
 Description=Cloudflare tunnel for WebSWR
@@ -21,7 +21,7 @@ Exec=tunnel --metrics 127.0.0.1:20241 run
 # (printf, not echo -- a trailing newline would corrupt the token.)
 Secret=webswr-tunnel-token,type=env,target=TUNNEL_TOKEN
 Network=webswr-backend.network
-Network=webswr-egress.network
+Network=webswr-outbound.network
 # No AutoUpdate= here: webswr-update.sh pulls this image every night, checks that the
 # tunnel works on it and goes back if not. `podman auto-update` would skip all that.
 

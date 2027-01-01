@@ -15,6 +15,7 @@ so it runs anywhere the rest of the suite does.
 Deliberate, documented differences are listed in ACCEPTED_DIFFS below; anything
 else is a failure.
 """
+import ipaddress
 import os
 import re
 import subprocess
@@ -52,6 +53,8 @@ ACCEPTED_DIFFS = """
     that puts one in force checks it, and can go back.
   - podman needs ReadOnlyTmpfs=false, or it adds writable folders from which
     programs can be run. Docker adds only /dev/shm (64 MB, noexec).
+  - podman's outbound network leads to the internet only. Compose can't set such
+    routes, so under docker that takes a rule in the host's firewall: see SECURITY.md.
   - podman also builds without capabilities; docker's builder has no such option.
   - podman adds UserNS=auto:size=N per container (a private, non-overlapping
     host UID range each). Compose has no per-service equivalent, so this is
@@ -199,16 +202,40 @@ check(val(build_q, "PodmanArgs") == ["--cap-drop=ALL"]
 
 print("\n== network topology ==")
 back_q = quadlet(("deploy", "quadlet", "webswr-backend.network"))
-egress_q = quadlet(("deploy", "quadlet", "webswr-egress.network"))
+out_q = quadlet(("deploy", "quadlet", "webswr-outbound.network"))
 check("internal: true" in compose and val(back_q, "Internal") == ["true"],
       "backend network is internal in both")
-check(val(egress_q, "Internal") == [], "egress network is not internal in either")
+check(val(out_q, "Internal") == [], "the tunnel's outbound network is not internal in either")
 # The property that actually matters: nginx must have no route off the host.
 check(re.search(r"networks:\n\s+- backend\n", site_c)
       and val(site_q, "Network") == ["webswr-backend.network"],
       "nginx joins ONLY the internal network in both (zero egress)")
-check(sorted(val(tun_q, "Network")) == ["webswr-backend.network", "webswr-egress.network"],
+check(sorted(val(tun_q, "Network")) == ["webswr-backend.network", "webswr-outbound.network"],
       "tunnel joins both networks in both")
+# A hijacked tunnel must not get to the server itself or to the local network. So every
+# private range has a route to an address that is in the network (or the container
+# wouldn't start) and that no container can be given (or it would start to lead somewhere).
+subnet, lease = (ipaddress.ip_network((val(out_q, k) or ["0.0.0.0/32"])[0]) for k in ("Subnet", "IPRange"))
+routes = [re.fullmatch(r"--route=([\d./]+),([\d.]+)", a) for a in val(out_q, "PodmanArgs")]
+closed = [ipaddress.ip_network(r.group(1)) for r in routes if r]
+dead = {ipaddress.ip_address(r.group(2)) for r in routes if r}
+
+
+def is_closed(address):
+    return any(ipaddress.ip_address(address) in net for net in closed)
+
+
+shut = ["169.254.1.1", "169.254.1.2", "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.0.1",
+        "192.168.255.254", "100.64.0.1", "100.127.255.254"]
+left = [a for a in shut if not is_closed(a)]
+check(all(routes) and not left, "the outbound network has no way to the server or the local network%s" % (" (open: %s)" % left if left else ""))
+check(not any(is_closed(a) for a in ("1.1.1.1", "198.41.192.7", "172.15.0.1", "172.32.0.1", "100.128.0.1", "192.169.0.1")),
+      "...and the internet stays open")
+check(len(dead) == 1 and all(d in subnet and d not in lease and d not in (subnet[0], subnet[1], subnet[-1]) for d in dead)
+      and lease.subnet_of(subnet), "...because those routes end at an address that nobody has or can get")
+check(val(out_q, "IPv6") == [], "...and there is no IPv6 to go round them")
+# Podman leaves a network that exists as it is, whatever its file says.
+check(val(out_q, "NetworkName") == ["webswr-outbound"], "...under a name that no earlier version used")
 
 print("\n== deploy-script invariants: update.sh vs deploy/bin/webswr-update.sh ==")
 d_sh = read("update.sh")

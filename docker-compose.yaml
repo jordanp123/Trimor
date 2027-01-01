@@ -70,6 +70,8 @@ services:
 # backend is internal-only: the nginx container can answer cloudflared but has
 # NO route to the internet at all (it's a static file server; zero egress
 # need). Only cloudflared can reach out, via egress, to the Cloudflare edge.
+# (And to the local network, which Podman's side prevents but compose can't: see "The
+# tunnel gets to the internet and no further" in SECURITY.md.)
 # Renamed from "web" (not modified in place) because docker can't reconfigure
 # an existing network -- new names let the unattended `compose up -d` create
 # them cleanly; the orphaned "web" network is unused and pruned next run.

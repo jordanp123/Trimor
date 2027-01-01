@@ -66,7 +66,7 @@ deploy/
   install.sh                     installs + wires everything (run this)
   quadlet/                       -> ~/.config/containers/systemd/
     webswr-backend.network         internal-only network (nginx: no egress)
-    webswr-egress.network          outbound network (tunnel only)
+    webswr-outbound.network        outbound network (tunnel only, internet only)
     webswr-website.build           builds the site image from the webroot
     webswr-website.container       nginx service
     webswr-cloudflared.container   tunnel service
@@ -77,7 +77,7 @@ deploy/
     webswr-update.sh             -> ~/.local/bin/
   seccomp/                       -> ~/.config/webswr/ (the two .json files)
     nginx.json, tunnel.json        the system calls each program may make
-    try.sh                         tries both on this host before they go live
+    try.sh                         tries both, and the tunnel's network, before they go live
     make_filters.py                makes both from Podman's own list
 ```
 
@@ -301,6 +301,59 @@ can say:
 | `already runs under ID 60000` | Another container of this account uses that ID. Change `APART_ID` in `deploy/bin/webswr-update.sh`. |
 | `holds something other than data` | The download produced a file it never should. Nothing was published. Find out why before the next run. |
 
+## The tunnel's network
+
+The tunnel needs the internet, and nothing else outside its container but nginx. On an
+ordinary network it could also connect to this server (Podman shows it to containers as
+`169.254.1.2`, with SSH and everything else that listens on all addresses) and to every
+machine on your local network. On `webswr-outbound` it can't: all private addresses are
+routed to an address nobody has. So whoever takes over cloudflared can't go on from there.
+
+**If the same tunnel also carries other services** of this server or your local network,
+they would stop working. In the Cloudflare dashboard, the tunnel's public hostnames
+should all point to `http://website:8080` (or `http://WebSWR:8080`).
+
+Earlier versions had a network called `webswr-egress`. To switch, once the commit that
+brings the new one has been deployed:
+
+1. Install the new units, and make the network. Nothing restarts yet:
+
+   ```sh
+   ~/webswr/Trimor/deploy/install.sh --yes
+   systemctl --user start webswr-outbound-network.service
+   ```
+
+2. Try it with a second copy of the tunnel, which takes a minute or two:
+
+   ```sh
+   ~/webswr/Trimor/deploy/seccomp/try.sh
+   ```
+
+   It should say `it leads to the internet`, `it doesn't lead to this server` and, in
+   the end, `Both programs work with these filters and networks`.
+
+3. Switch. This interrupts the site for a few seconds, like every nightly run:
+
+   ```sh
+   systemctl --user restart webswr-cloudflared
+   ```
+
+   Do this right away, or go back as below. Otherwise the next nightly run does it, and
+   that can't put an older unit back.
+
+To go back, until `install.sh` is run again:
+
+```sh
+sed -i 's/webswr-outbound/webswr-egress/' ~/.config/containers/systemd/webswr-cloudflared.container
+systemctl --user daemon-reload
+systemctl --user restart webswr-egress-network webswr-cloudflared
+```
+
+For that, the old `webswr-egress.network` stays in `~/.config/containers/systemd/`. It
+does no harm there, and the nightly clean-up removes the network itself. If making the
+new network fails because its addresses are `already used`, pick others in
+`deploy/quadlet/webswr-outbound.network`.
+
 ## The system-call filters
 
 Containers share the host's kernel, so a flaw in the kernel is the usual way out
@@ -345,7 +398,7 @@ contains them has to be on the server already.
    ~/webswr/Trimor/deploy/seccomp/try.sh
    ```
 
-2. If it ends with "Both programs work with these filters", install them. Nothing
+2. If it ends with "Both programs work with these filters and networks", install them. Nothing
    restarts yet:
 
    ```sh
@@ -719,6 +772,10 @@ count the routes its container has. It should say `1 route(s), 0 to the internet
 ```sh
 podman exec WebSWR awk 'NR > 1 { n++; if ($2 == "00000000") d++ } END { print n+0 " route(s), " d+0 " to the internet" }' /proc/net/route
 ```
+
+The tunnel's network is the other way round: it must lead to the internet, but not to
+this server. [`try.sh`](#the-tunnels-network) tests that, with Podman's default network
+for comparison.
 
 And the filter: from inside nginx's container not even its own port can be
 reached. This should end in `Function not implemented`:

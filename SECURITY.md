@@ -259,6 +259,15 @@ shell and its small tools. One gap, a program writing to its own memory through
 `/proc/self/mem`, can only be closed on the server, with a boot setting: "One setting
 for the server itself" in `deploy/README.md`.
 
+**The tunnel gets to the internet and no further.** cloudflared is the one program here
+that faces the outside and may open connections. In the Podman deployment, its outbound
+network sends every private address to one that nobody has, so a hijacked tunnel can't
+go on to the server's own services (SSH, for one) or to the local network.
+`tests/deploy_parity.py` checks those routes, and `deploy/seccomp/try.sh` tries them on
+the real host. Docker Compose has no such setting. There, block the private ranges for
+the `egress` network in the host's firewall: in the `DOCKER-USER` chain for the local
+network, and in `INPUT` for the server itself.
+
 **A new image or filter has to prove itself.** Both images are refreshed every night,
 and a new one can start and still not work, as can a program with a new filter. So
 each container has to stay up on it and do its job (the site answers, the tunnel

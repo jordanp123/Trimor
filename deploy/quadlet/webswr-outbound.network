@@ -1,0 +1,27 @@
+# Outbound network. ONLY the cloudflared container joins this one, so the tunnel can
+# reach Cloudflare while nginx stays sealed off.
+#
+# It leads to the internet and nowhere else. On an ordinary network, a hijacked
+# cloudflared could also open connections to this server (Podman shows it to containers
+# as 169.254.1.2, so to SSH and whatever else listens on all addresses) and to every
+# machine on the local network. Here the private address ranges are routed to .254, an
+# address in this network that nobody has, so such connections end in "host
+# unreachable". The containers' own network and the one it shares with nginx are more
+# specific routes, so those still work.
+#
+# A network that exists already keeps its settings. So to change any here, give the
+# network a new name, in this file's name as well.
+[Unit]
+Description=WebSWR outbound network (tunnel only, internet only)
+
+[Network]
+NetworkName=webswr-outbound
+# The routes need an address that is known beforehand, hence a fixed subnet. If this one
+# is taken, change all its mentions below. IPRange keeps .254 from ever being given out.
+Subnet=10.213.77.0/24
+IPRange=10.213.77.0/25
+PodmanArgs=--route=10.0.0.0/8,10.213.77.254
+PodmanArgs=--route=172.16.0.0/12,10.213.77.254
+PodmanArgs=--route=192.168.0.0/16,10.213.77.254
+PodmanArgs=--route=169.254.0.0/16,10.213.77.254
+PodmanArgs=--route=100.64.0.0/10,10.213.77.254

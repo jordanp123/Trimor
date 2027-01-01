@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Try the system-call filters in this folder on this host before they go live.
+# Try the system-call filters in this folder, and the tunnel's network, on this host
+# before they go live.
 #
 #   ~/webswr/Trimor/deploy/seccomp/try.sh
 #
@@ -41,11 +42,15 @@ throwaway() { podman run --rm --network webswr-backend "${SAFE[@]}" --tmpfs /tmp
 plain() { throwaway --entrypoint "$1" "$SITE_IMAGE" "${@:2}"; }
 limited() { throwaway --security-opt "seccomp=$HERE/nginx.json" --entrypoint "$1" "$SITE_IMAGE" "${@:2}"; }
 
+# leads_to NETWORK ADDRESS PORT -- can a container on NETWORK open that connection?
+leads_to() { podman run --rm --network "$1" "${SAFE[@]}" --entrypoint nc "$SITE_IMAGE" -z -w 5 "$2" "$3" 2>/dev/null; }
+
 [ "$(id -u)" != 0 ] || { echo "Run this as the account the site runs under, not as root." >&2; exit 2; }
 for need in "image exists $SITE_IMAGE" "image exists $TUNNEL_IMAGE" "secret inspect webswr-tunnel-token"; do
   # shellcheck disable=SC2086  # deliberate: the words are separate arguments
   podman $need >/dev/null 2>&1 || { echo "Not found: ${need##* }. Is the site deployed under this account?" >&2; exit 2; }
 done
+podman network exists webswr-outbound || { echo "Not found: the network webswr-outbound. Run deploy/install.sh, then: systemctl --user start webswr-outbound-network.service" >&2; exit 2; }
 remove
 trap remove EXIT
 
@@ -97,9 +102,17 @@ else
   esac
 fi
 
+echo "== the tunnel's network"
+if leads_to webswr-outbound 1.1.1.1 443; then ok "it leads to the internet"; else bad "it doesn't lead to the internet"; fi
+# Podman shows this server to its containers under that address. Its SSH is as good a
+# door to knock on as any; whether it is there shows on Podman's default network.
+if ! leads_to podman 169.254.1.2 22; then echo "  --: this server answers no container on port 22, so whether it is out of reach can't be seen"
+elif leads_to webswr-outbound 169.254.1.2 22; then bad "it still leads to this server"
+else ok "it doesn't lead to this server (Podman's default network does)"; fi
+
 echo "== cloudflared, with $HERE/tunnel.json"
 copy --name webswr-try-tunnel "${SAFE[@]}" --security-opt "seccomp=$HERE/tunnel.json" \
-  --network webswr-backend --network webswr-egress --user 17000:17000 \
+  --network webswr-backend --network webswr-outbound --user 17000:17000 \
   --memory=256m --pids-limit=4096 --cpu-shares=768 \
   --secret webswr-tunnel-token,type=env,target=TUNNEL_TOKEN \
   "$TUNNEL_IMAGE" tunnel --metrics 127.0.0.1:20241 run
@@ -137,6 +150,6 @@ if [ -n "${live:-}" ]; then   # its log can be read
 fi
 
 echo
-if [ "$fails" -eq 0 ]; then echo "Both programs work with these filters. To use them, run deploy/install.sh; the next nightly run puts them in force."
+if [ "$fails" -eq 0 ]; then echo "Both programs work with these filters and networks. To use them, run deploy/install.sh; the next nightly run puts them in force."
 else echo "$fails FAILED. Nothing was changed; the live containers keep their current filter."; fi
 [ "$fails" -eq 0 ]
