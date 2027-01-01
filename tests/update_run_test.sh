@@ -261,6 +261,13 @@ fails=0
 ok()  { echo "  ok: $1"; }
 bad() { echo "  FAIL: $1"; fails=$((fails + 1)); }
 
+# The real podman and docker may be here too, and these scripts replace containers and
+# delete images. So nothing runs unless a script would find the stand-ins first.
+for f in "$T"/bin/*; do
+  [ "$(PATH="$T/bin:$PATH"; command -v "${f##*/}")" = "$f" ] ||
+    { echo "  FAIL: the stand-in for ${f##*/} would not be used (may programs run from ${TMPDIR:-/tmp}?)"; exit 1; }
+done
+
 echo "  -- install.sh"
 world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed" "$1/filters" "$1/checks"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
 world "$T/install"

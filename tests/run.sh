@@ -1,7 +1,8 @@
 #!/bin/sh
-# All headless tests via macOS JavaScriptCore (no Node, no browser, no deps).
+# All headless tests, on macOS or Linux (no browser, no packages).
 #   tests/run.sh           run engine tests + UI smoke test
-# Concatenates the relevant modules into a bundle and runs each with osascript.
+# Concatenates the relevant modules into a bundle and runs each with tests/runjs.sh:
+# in macOS's JavaScriptCore, or in Node where that doesn't exist.
 DIR=$(cd "$(dirname "$0")/.." && pwd)
 fail=0
 
@@ -10,7 +11,7 @@ runbundle() {
   BUNDLE=$(mktemp /tmp/swr_test.XXXXXX.js)
   cat "$@" > "$BUNDLE"
   echo "== $label =="
-  osascript -l JavaScript "$BUNDLE"; rc=$?
+  sh "$DIR/tests/runjs.sh" "$BUNDLE"; rc=$?
   rm -f "$BUNDLE"
   [ $rc -ne 0 ] && fail=1
   echo ""
@@ -61,7 +62,8 @@ echo ""
 
 # Signed-commit gate: the nightly deploy must refuse unsigned and foreign-signed
 # commits. Runs the gate's exact text from both update scripts against real
-# throwaway repositories (needs git and ssh-keygen, both stock on macOS).
+# throwaway repositories (needs git and ssh-keygen: both stock on macOS, and in the
+# packages git and openssh-client on Linux).
 echo "== signed-commit gate (only commits signed by a trusted key deploy) =="
 if bash "$DIR/tests/signed_deploy_test.sh"; then :; else fail=1; fi
 echo ""

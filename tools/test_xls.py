@@ -172,7 +172,7 @@ def _alarm(signum, frame):
     raise _Hung()
 
 
-import signal  # noqa: E402  (POSIX; the suite runs on macOS)
+import signal  # noqa: E402  (POSIX; the suite runs on macOS and Linux)
 signal.signal(signal.SIGALRM, _alarm)
 for label, blob in [
     ("empty input", b""),

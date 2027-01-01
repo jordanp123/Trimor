@@ -2,8 +2,8 @@
 """Share links are untrusted input: load the page with hostile ones.
 
 Each case is one fresh page load with a planted share link, in the same
-headless JavaScriptCore harness as the other UI tests (tests/dom_shim.js plus
-the real modules). Every load must end one of three ways -- refused with a
+headless harness as the other UI tests (tests/dom_shim.js plus the real
+modules, run by tests/runjs.sh). Every load must end one of three ways -- refused with a
 message, results rendered, or "not enough historical data" -- and never with
 a crash, a hang, NaN / Infinity / "undefined" on screen, or a dropdown holding
 a value it doesn't offer.
@@ -14,7 +14,7 @@ half-applied restore of 2026-12-12 was found: a value whose toString isn't a
 function made String() throw partway through restoring a link, which left
 dropdowns blank and silently dropped every income and expense row.
 
-Pure stdlib + osascript (macOS). Run from anywhere: python3 tests/fuzz_links.py
+Pure stdlib + osascript (macOS) or Node. Run from anywhere: python3 tests/fuzz_links.py
 """
 import json
 import os
@@ -143,7 +143,7 @@ def load_page(payload):
             with open(os.path.join(ROOT, "tests", "fuzz_check.js"), encoding="utf-8") as src:
                 f.write(src.read())
         try:
-            r = subprocess.run(["osascript", "-l", "JavaScript", path], capture_output=True, text=True, timeout=120)
+            r = subprocess.run(["sh", os.path.join(ROOT, "tests", "runjs.sh"), path], capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
             return None, "no result in 120 s (hung)"
     out = (r.stdout or "") + (r.stderr or "")

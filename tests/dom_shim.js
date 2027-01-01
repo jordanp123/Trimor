@@ -1,6 +1,6 @@
 /*
  * dom_shim.js -- a minimal browser/DOM/canvas shim so the page scripts can run
- * headlessly in JavaScriptCore (osascript). Lets us smoke-test ui.js + charts.js
+ * headlessly in JavaScriptCore (osascript) or Node. Lets us smoke-test ui.js + charts.js
  * (read form -> run engine -> render -> draw) with no browser. Not a real DOM:
  * just enough surface for our code, with element values pre-seeded to the
  * index.html defaults. Unknown element ids are recorded so a ui/html id mismatch

@@ -103,12 +103,17 @@ so the cutover has no downtime and rolls back with one command.
 
 ## Tests
 
-All tests run headlessly via macOS **JavaScriptCore** (`osascript`) — no Node, no
-browser, no dependencies:
+All tests run headlessly on macOS or Linux, with no browser and no packages to
+install from npm or PyPI:
 
 ```sh
 sh tests/run.sh
 ```
+
+The JavaScript ones run in macOS's own **JavaScriptCore** (`osascript`), or in
+**Node** where that doesn't exist. Besides that, the suite needs Python 3, Git and
+`ssh-keygen`. On Debian or Ubuntu:
+`sudo apt install nodejs python3 git openssh-client`.
 
 Three suites run: the engine + Monte Carlo math (validated against known results
 like the 4% rule ≈ 97% and SAFEMAX ≈ 3.8%), a UI smoke/integration test that

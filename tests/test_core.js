@@ -1,4 +1,4 @@
-// Headless engine tests. Run with: sh tests/run.sh   (uses macOS JavaScriptCore)
+// Headless engine tests. Run with: sh tests/run.sh   (macOS JavaScriptCore, or Node)
 var pass = 0, fail = 0;
 function assert(cond, msg) {
   if (cond) pass++;

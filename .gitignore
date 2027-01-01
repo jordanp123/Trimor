@@ -16,5 +16,8 @@ tools/.cache/
 # never overwrite the operator's edits.
 config.webswr
 
+# Python's compiled copies (macOS keeps them elsewhere)
+__pycache__/
+
 # Scratch
 *.tmp

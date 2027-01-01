@@ -1,7 +1,7 @@
 // Headless UI smoke test. ui.js's init() has already run (readyState=complete)
 // during script load -- driving read-inputs -> historical -> render -> inline
-// Monte Carlo -> render -> charts. If init() had thrown, osascript would have
-// errored before reaching here. Now assert the rendered DOM looks sane.
+// Monte Carlo -> render -> charts. If init() had thrown, the bundle would have
+// stopped before reaching here. Now assert the rendered DOM looks sane.
 var fails = 0;
 function A(c, m) { if (c) console.log("  ok: " + m); else { fails++; console.log("  FAIL: " + m); } }
 
@@ -659,7 +659,12 @@ function state_worst() {
   A(SWR.ui.__mcPending() === false,
     "...and no Monte Carlo run is in flight");
 
-  // The reader pressing Run is explicit consent: it must run normally.
+  // The reader pressing Run is explicit consent: it must run normally. Shown with a run
+  // just over the budget, because the one above needs more memory than a small server has.
+  trialsEl.value = "20000";
+  SWR.ui.__runForTest(true);
+  A(document.getElementById("formMsg").textContent.indexOf("wasn't started automatically") >= 0,
+    "a share link just over the budget waits as well");
   SWR.ui.__runForTest(false);
   A(document.getElementById("formMsg").textContent.indexOf("wasn't started automatically") < 0,
     "the reader's own Run is never deferred");
