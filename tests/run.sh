@@ -51,8 +51,9 @@ if python3 "$DIR/tools/test_pipeline.py"; then :; else fail=1; fi
 echo ""
 
 # The data files run as scripts in every visitor's browser, so the nightly job may
-# publish them only if they hold data and nothing else.
-echo "== data files hold nothing but data =="
+# publish them only if they hold data and nothing else, and no figure that the site
+# already has may have changed.
+echo "== data files hold nothing but data, and the figures they should =="
 if python3 "$DIR/tests/only_data_test.py"; then :; else fail=1; fi
 echo ""
 

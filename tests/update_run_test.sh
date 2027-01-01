@@ -268,19 +268,39 @@ chmod +x "$T"/bin/*
 # ---- one signed checkout of this repo, with stand-ins for the data fetchers ----
 cp -R "$ROOT/deploy" "$ROOT/update.sh" "$ROOT/docker-compose.yaml" "$ROOT/Dockerfile" \
   "$ROOT/.dockerignore" "$ROOT/nginx.conf" "$ROOT/index.html" "$T/up/"
-cat > "$T/up/tools/fetch_data.py" <<'PY'
-import os, pathlib
-root = pathlib.Path(__file__).resolve().parents[1]
-(root / "data" / "market-data.json").write_text("{}")
-if not os.path.exists(os.environ["W"] + "/fetch-empty"):
-    (root / "js" / "market-data.js").write_text("alert(1)" if os.path.exists(os.environ["W"] + "/fetch-code") else 'self.SWR_DATA = {};\n')
+# The real fetchers, whose rules only_data.py uses, except that each "downloads" the data
+# that the repo has already.
+mkdir "$T/up/tools/real"
+cp "$ROOT"/js/market-data.js "$ROOT"/js/cape-data.js "$T/up/tools/real/"
+cp "$ROOT"/data/*.json "$T/up/data/"
+cp "$ROOT"/tools/*.py "$T/up/tools/"
+for f in fetch_data fetch_cape; do
+  grep -qx 'if __name__ == "__main__":' "$ROOT/tools/$f.py" || { echo "  FAIL: $f.py doesn't end the way this test expects"; exit 1; }
+  sed '/^if __name__ == "__main__":$/,$d' "$ROOT/tools/$f.py" > "$T/up/tools/$f.py"
+done
+cat >> "$T/up/tools/fetch_data.py" <<'PY'
+if __name__ == "__main__":
+    js, asked = os.path.join(ROOT, "js"), lambda what: os.path.exists(os.environ["W"] + "/fetch-" + what)
+    with open(os.path.join(HERE, "real", "market-data.js"), encoding="utf-8") as fh:
+        text = fh.read()
+    if asked("false"):   # a download that was taken over: 5 points more on most stock years, in both files
+        doc = json.loads(text[text.index("= {") + 2:-2])
+        doc["stocks"] = [v if y < 1929 or y in (1931, 2008) else v + 0.05 for y, v in zip(doc["years"], doc["stocks"])]
+        text = "self.SWR_DATA = " + json.dumps(doc) + ";\n"
+        with open(os.path.join(ROOT, "data", "market-data.json"), "w") as fh:
+            json.dump(doc, fh)
+    if asked("linked"):  # its folder leads somewhere else
+        os.rename(js, js + "-elsewhere")
+        os.symlink(js + "-elsewhere", js)
+    if not asked("empty"):
+        with open(os.path.join(js, "market-data.js"), "w", encoding="utf-8") as fh:
+            fh.write("alert(1)" if asked("code") else text)
 PY
-cat > "$T/up/tools/fetch_cape.py" <<'PY'
-import pathlib
-(pathlib.Path(__file__).resolve().parents[1] / "js" / "cape-data.js").write_text(
-    "self.SWR_CAPE = {};\nif (typeof self !== 'undefined' && self.SWR_DATA) self.SWR_DATA.cape = self.SWR_CAPE.capeAnnual;\n")
+cat >> "$T/up/tools/fetch_cape.py" <<'PY'
+if __name__ == "__main__":
+    import shutil
+    shutil.copy(os.path.join(HERE, "real", "cape-data.js"), os.path.join(ROOT, "js"))
 PY
-cp "$ROOT/tools/only_data.py" "$T/up/tools/"
 # (The real one is run by set_apart_test.py, where the computer lets it.)
 cat > "$T/up/tools/set_apart.py" <<'PY'
 import os, sys
@@ -432,6 +452,8 @@ scenario() {
     *"build fails"*) : > "$W/build-fails" ;;
     *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
     *"fetch brings a program"*) : > "$W/fetch-code" ;;
+    *"fetch brings false figures"*) : > "$W/fetch-false" ;;
+    *"fetch leaves a linked folder"*) : > "$W/fetch-linked" ;;
     *"is cut off"*) : > "$W/cut-off" ;;
     *"fetch swaps a file"*) : > "$W/fetch-swap" ;;
     *"fetch gets no process space"*) : > "$W/no-space" ;;
@@ -522,6 +544,8 @@ scenario() {
   # Whatever a container prints: it can't pass for a line of the job's own, act on the
   # terminal that shows the log, or fill it.
   [ "$(grep -c '^=== ' "$log")" -eq "$([ "$end" = nothing ] && echo 1 || echo 2)" ] || problem="$problem; more lines than the first and the last look like those"
+  # What the check of the data has to say stands beside the OK line.
+  case "$end" in ok|warning) tail -5 "$log" | grep -q '^data: 1871-[0-9]*, checked again' || problem="$problem; the end of the log doesn't say that the data was checked" ;; esac
   ! LC_ALL=C grep -q '[^[:print:][:blank:]]' "$log" || problem="$problem; control characters in the log"
   [ "$(wc -c < "$log")" -lt 20000 ] || problem="$problem; the log is $(wc -c < "$log") bytes long"
   [ -z "$(ls "$W/checks")" ] || problem="$problem; a container that checks the site is left behind"
@@ -576,6 +600,8 @@ the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
 the run is cut off while the new site is being checked|ok|ok|ok|ok|nothing|site-new|tunnel-old|
 the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
 the data fetch brings a program along|ok|ok|ok|ok|aborted|site-old|tunnel-old|holds something other than data
+the data fetch brings false figures along|ok|ok|ok|ok|aborted|site-old|tunnel-old|market-data.js holds other figures than it should
+the data fetch leaves a linked folder|ok|ok|ok|ok|aborted|site-old|tunnel-old|market-data.js is missing or not a regular file
 the data fetch swaps a file while they are copied back|ok|ok|ok|ok|aborted|site-old|tunnel-old|cape-data.js holds something other than data
 the data fetch gets no process space of its own|ok|ok|ok|ok|aborted|site-old|tunnel-old|setpriv could not be set apart
 the data fetch can't be set apart|ok|ok|ok|ok|aborted|site-old|tunnel-old|could not be given a user ID and process space of its own

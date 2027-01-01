@@ -78,6 +78,31 @@ check(years[0] == 1928 and years[-1] == 2035 and len(years) == 108,
 check(all(len(v) == len(years) for v in series.values()), "...with every series the same length")
 
 
+print("== a new year waits until every series has its figure ==")
+check([fd.parse_pct(t) for t in ("5.00%", "", "-", "NA", "N/A", "#N/A", "TBD", "1e999", "nan")] == [0.05] + [None] * 8,
+      "a cell without a number is a missing figure, whatever it says instead")
+
+
+def usable(gaps=(), no_cpi=(), first=2023, last=2026, published_to=2025):
+    """usable_years() on a full table for first..last, minus gaps {(series, year)} and CPI years."""
+    ys = list(range(first, last + 1))
+    table = {k: [None if (k, y) in gaps else 0.05 for y in ys] for k in fd.COLS}
+    use, waits = fd.usable_years(ys, table, {y: 0.03 for y in ys if y not in no_cpi}, published_to)
+    return [ys[i] for i in use], waits
+
+
+check(usable() == ([2023, 2024, 2025, 2026], {}), "a complete new year is used")
+check(all(usable({(k, 2026)}) == ([2023, 2024, 2025], {2026: k}) for k in fd.COLS), "2026 without any one of the %d series is left out" % len(fd.COLS))
+check(usable({("cash", 2026), ("reit", 2026)})[1] == {2026: "cash, reit"}, "...and the log can say what it waits for")
+check(usable(no_cpi={2026}) == ([2023, 2024, 2025], {2026: "a final December CPI"}), "2026 without a final December CPI waits as before")
+check(usable({("gold", 2026)}, last=2027) == ([2023, 2024, 2025], {2026: "gold", 2027: "the year before it"}),
+      "a later year can't be used before it, which would leave a gap")
+check(usable({("gold", 2025)})[0] == [2023, 2024, 2025, 2026],
+      "a year the site already has is NOT left out when it loses a figure (so the history check stops the run)")
+check(passes(span(2025), date(2027, 1, 20)) and cur(2025, date(2027, 1, 20)) == "ok",
+      "while 2026 waits in January, the data through 2025 is accepted, and the site shows no notice about it")
+
+
 def raises(fn, *args):
     """The ShillerError message fn(*args) raises, or None if it returned."""
     try:
@@ -234,6 +259,33 @@ with tempfile.TemporaryDirectory() as tmp:
     check(not guard(s4, list(base["inflation"])), "+1.5pp on Damodaran's stock years (the attack the review ran) stops it")
     check(guard({k: v + [0.07] for k, v in ser.items()}, list(base["inflation"]) + [0.03], years=yrs + [1931]),
           "a year that is new today has no baseline and passes")
+    check(fd.last_published(path) == 1930 and fd.last_published(path + ".none") == fd.BASELINE_LAST,
+          "the last published year is read from the shipped data")
+
+    # Real estate in the newest shipped year is an estimate when it first appears.
+    def moved(key, year, by, years=yrs):
+        """What history_unchanged() reports as let through, or None if it stops the run."""
+        bent = {k: v + [0.07] * (len(years) - len(yrs)) for k, v in ser.items()}
+        bent[key][yrs.index(year)] += by
+        said = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(said):
+                got = fd.history_unchanged(years, bent, base["inflation"] + [0.03] * (len(years) - len(yrs)), path=path)
+        except SystemExit:
+            return None
+        return got if said.getvalue().count("[REVISED]") == len(got) else "not in the log"
+    newer = yrs + [1931]                               # the update that brings the next year, too
+    check(moved("reit", 1930, -0.0164, newer) == ["reit 1930: now +4.36%, shipped +6.00%"],
+          "real estate's newest year 1.64pp lower (2022's revision, the largest seen) passes, and the log says so")
+    check(moved("reit", 1930, 0.0199) and moved("reit", 1930, 0.0201) is None and moved("reit", 1930, -0.0201) is None,
+          "...up to 2pp either way, and no further")
+    check(moved("reit", 1929, 0.005) is None and moved("reit", 1929, 0.005, newer) is None, "...not in an older year")
+    check(all(moved(k, 1930, 0.001, newer) is None for k in fd.COLS if k != "reit"), "...and not in any other series")
+    check(moved("reit", 1930, 0.0004) == [], "a difference within the usual tolerance is not called a revision")
+    both = {k: list(v) for k, v in ser.items()}
+    both["reit"][-1] += 0.01
+    both["cash"][yrs.index(1929)] += 0.01
+    check(not guard(both, list(base["inflation"])), "a revision that is let through doesn't hide another change")
 
 
 print("== every year inside a plausible range ==")
@@ -261,6 +313,11 @@ for label, key, year, value in (("stocks +230% in the newest year (a slipped dec
     bent = {k: list(v) for k, v in ser_r.items()}
     bent[key][yrs_r.index(year)] = value
     check(not sane(bent, infl_r), "stops the run: %s" % label)
+without = lambda k: {n: v[:-1] + [None] if n == k else list(v) for n, v in ser_r.items()}
+check(not any(sane(without(k), infl_r) for k in fd.COLS), "stops the run: the newest year without any one of its figures")
+bent = {n: list(v) for n, v in ser_r.items()}
+bent["gold"][yrs_r.index(1900)] = 0.0
+check(not sane(bent, infl_r), "stops the run: a gold figure for 1900, where there is none")
 bent_i = list(infl_r)
 bent_i[-1] = 2.68
 check(not sane(ser_r, bent_i), "stops the run: the newest inflation read as +268%")

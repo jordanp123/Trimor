@@ -197,25 +197,30 @@ refuses a run in which any figure it has already shipped comes out different:
 every year of Damodaran's returns, Shiller's CPI and pre-1928 series, and the
 CAPE history (all but its newest three years, which Shiller still revises).
 History does not change, so a change means a source, or the way it is read, has
--- and nothing reaches the site until a person has looked. Every series must
-also stay inside a generous plausible range each year, which is what vets a
-newly published year. When a source genuinely revises past figures, or a method
-change is deliberate, review the changes the run lists, re-run
-`fetch_data.py --refresh --accept-history-change` (and `fetch_cape.py` with the
-same flag), and commit the regenerated data.
+-- and nothing reaches the site until a person has looked. One figure is exempt,
+within limits: real estate in the newest year is an estimate that Damodaran corrects
+in his next update, so it may move by up to two percentage points from the committed
+value (the largest correction so far was 1.6), and the run's log says so. Every series
+must also stay inside a generous plausible range each year, which is what vets a
+newly published year. That year is used only once every series has a figure for it.
+When a source genuinely revises past figures, or a method change is deliberate, review
+the changes the run lists, re-run `fetch_data.py --refresh --accept-history-change` (and
+`fetch_cape.py` with the same flag), and commit the regenerated data.
 
 ### Once a year
 
 The data grows by one year every January. A deployed site takes that in its
 stride; a few things with a date on them still need a person:
 
-- **January: nothing to do on a deployed site.** The nightly pipeline accepts a
-  newly published year by itself, as soon as Damodaran has published it and
-  Shiller's workbook carries a final December CPI for it (confirmed by the BLS,
-  or three months old). It still refuses a year that is in progress, and a
-  dataset that has lost years. If Damodaran's January update also revised
-  earlier years, the nightly run stops instead and lists what changed: review
-  it, then regenerate with `--accept-history-change` as described above.
+- **January: look at the log once Damodaran has published the new year.** The nightly
+  pipeline accepts that year by itself, as soon as he has a figure for every series
+  and Shiller's workbook carries a final December CPI for it (confirmed by the BLS,
+  or three months old). Until then it leaves the year out, logs what it waits for,
+  and refreshes the rest as usual. It still refuses a year that is in progress, and a
+  dataset that has lost years. But his January update often revises earlier years as
+  well (four of the seven past updates that could be compared did). Then the nightly
+  run stops instead and lists what changed: review it, then regenerate with
+  `--accept-history-change` as described above.
   The Help text's year range and cycle counts are filled in from the data. If
   the newest year has not arrived by March, the site says so in its data notice.
   (`tools/test_pipeline.py` runs these rules against the dates that matter.)

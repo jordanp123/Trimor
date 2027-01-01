@@ -78,8 +78,6 @@ COLS = {
     "reit":     (6, "Real Estate"),
     "gold":     (7, "Gold"),
 }
-CORE = ("stocks", "bonds", "cash")  # must be fully populated for every year
-
 
 # --- fetch hardening (may run unattended from cron; treat the network and the
 # --- local machine as hostile) -------------------------------------------------
@@ -183,13 +181,18 @@ class TableParser(HTMLParser):
 
 
 def parse_pct(s):
+    """A percentage as a fraction; None if the cell holds no number.
+
+    A word where a number belongs ("TBD", "#N/A") counts as missing. usable_years()
+    then lets a new year wait for it, and history_unchanged() refuses it in a year that
+    has been published. (It used to end the run with a traceback.)"""
     s = s.replace("%", "").replace(",", "").replace("$", "").strip()
-    if s in ("", "-", "NA", "N/A"):
+    try:
+        v = float(s)
+    except ValueError:
         return None
-    v = float(s)
     # float() accepts "Infinity"/"NaN"/"1e999" -- non-finite values would emit as
     # bare `inf`/`nan`, which is INVALID JS and would break the served data file.
-    # Returning None routes them into the loud populated-every-year sanity checks.
     return round(v / 100.0, 6) if math.isfinite(v) else None
 
 
@@ -247,6 +250,30 @@ def december_cpi(wb, bls=None):
         elif bls and (y, 12) in bls and abs(v / bls[(y, 12)] - 1) <= CPI_CONFIRM_TOL:
             dec[y] = v
     return dec
+
+
+def usable_years(years, series, infl, published_to):
+    """(positions in `years` to use, {year: what it waits for}).
+
+    A year needs its inflation and a figure for EVERY series. If one is missing, the
+    engine leaves that asset out for the year and spreads its share over the others, so
+    in a bad year 60% stocks and 40% cash would lose what 100% stocks lose. A new year
+    may come out with a figure still to follow; then it waits, as does any after it.
+
+    That goes for years after `published_to`, the last one the site already has. If
+    one of those loses a figure, something is wrong: it stays in, and
+    history_unchanged() stops the run.
+    """
+    use, waits = [], {}
+    for i, y in enumerate(years):
+        missing = [k for k in COLS if series[k][i] is None] + ([] if y in infl else ["a final December CPI"])
+        if waits and y > published_to:
+            waits[y] = "the year before it"
+        elif missing and y > published_to:
+            waits[y] = ", ".join(missing)
+        elif y in infl:
+            use.append(i)
+    return use, waits
 
 
 def dec_dec_inflation(dec):
@@ -521,9 +548,10 @@ def sanity(years, series, inflation, today=None):
         ("2008 bonds flight-to-safety > +10%", S("bonds", 2008) > 0.10),
         ("stocks & bonds populated every year",
          all(series[k][i] is not None for k in ("stocks", "bonds") for i in range(len(years)))),
-        ("gold/cash null pre-1928",
-         all(series["gold"][i] is None and series["cash"][i] is None for i in range(n_ext))),
-        ("gold/cash present from 1928", series["gold"][n_ext] is not None and series["cash"][n_ext] is not None),
+        ("nothing but stocks, bonds and inflation before %d" % (EXT_LAST + 1),
+         all(v is None for k in COLS if k not in ("stocks", "bonds") for v in series[k][:n_ext])),
+        ("every series populated from %d" % (EXT_LAST + 1),
+         all(v is not None for k in COLS for v in series[k][n_ext:])),
     ] + [
         ("%s within %+.0f%%..%+.0f%% every year (got %s)" % (
             k, lo * 100, hi * 100,
@@ -567,10 +595,31 @@ def sanity(years, series, inflation, today=None):
 # decimals than before, and for nothing else.
 HISTORY_TOL = 0.0005
 ACCEPT_FLAG = "--accept-history-change"
+# One figure has changed in every update since 2023: real estate in the newest year. The
+# index behind it comes out months late, so he first publishes an estimate. In the yearly
+# tables that he keeps (pc/archives/histretSP22.xlsx and on), 2022 went from 7.30% to
+# 5.67% a year later, 2023 from 6.29% to 5.68% and 2024 from 4.24% to 3.96%; after that
+# they stayed. So that one figure may move this far, and the log says that it did. It is
+# measured against the committed data, so small moves can't add up.
+# No other series gets this. Whenever another one's newest year moved, older years of it
+# moved too: he had changed how he works it out, and a person should see that.
+ESTIMATED = {"reit": 0.02}
+
+
+def last_published(path=None):
+    """The last year in the data already shipped."""
+    try:
+        with open(path or os.path.join(ROOT, "data", "market-data.json"), encoding="utf-8") as f:
+            return json.load(f)["years"][-1]
+    except FileNotFoundError:
+        return BASELINE_LAST
+    except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+        sys.exit(f"FATAL: cannot read the previously shipped data to see where it ends ({e!r}).")
 
 
 def history_unchanged(years, series, inflation, path=None, accept=False):
-    """Guard: the history already shipped must come out the same.
+    """Guard: the history already shipped must come out the same. Returns what was let
+    through under ESTIMATED, a line for each figure.
 
     `path` is the previously shipped data/market-data.json (the deploy scripts
     stage the committed copy next to the fetchers). A deliberate method change
@@ -580,7 +629,7 @@ def history_unchanged(years, series, inflation, path=None, accept=False):
     path = path or os.path.join(ROOT, "data", "market-data.json")
     if not os.path.exists(path):
         print(f"  [SKIP] no previously shipped {os.path.basename(path)} to compare with")
-        return
+        return []
     keys = ["inflation"] + list(COLS)          # every series the file carries
     try:
         with open(path, encoding="utf-8") as f:
@@ -592,7 +641,7 @@ def history_unchanged(years, series, inflation, path=None, accept=False):
 
     idx = {y: i for i, y in enumerate(years)}
     new_series = dict(series, inflation=inflation)
-    bad, compared, worst = [], 0, 0.0
+    bad, moved, compared, worst = [], [], 0, 0.0
     for k in keys:
         for y in years:
             if y not in old_idx:
@@ -605,15 +654,22 @@ def history_unchanged(years, series, inflation, path=None, accept=False):
                 bad.append(f"{k} {y}: now {a}, shipped {b}")
                 continue
             compared += 1
+            line = f"{k} {y}: now {a * 100:+.2f}%, shipped {b * 100:+.2f}%"
+            if abs(a - b) > HISTORY_TOL and y == max(old_idx) and abs(a - b) <= ESTIMATED.get(k, 0):
+                moved.append(line)
+                continue
             worst = max(worst, abs(a - b))
             if abs(a - b) > HISTORY_TOL:
-                bad.append(f"{k} {y}: now {a * 100:+.2f}%, shipped {b * 100:+.2f}%")
+                bad.append(line)
     if not compared:
         sys.exit(f"FATAL: {path} shares no years with this run; history could not be compared.")
+    for line in moved:
+        print(f"  [REVISED] {line} (an estimate until the next January; up to "
+              f"{ESTIMATED[line.split()[0]] * 100:.0f}pp is let through)")
     if not bad:
-        print(f"  [PASS] {compared} shipped values reproduced (worst {worst * 100:.3f}pp, "
+        print(f"  [PASS] {compared - len(moved)} shipped values reproduced (worst {worst * 100:.3f}pp, "
               f"tolerance {HISTORY_TOL * 100:.2f}pp)")
-        return
+        return moved
     for line in bad[:8]:
         print(f"  [{'ACCEPTED' if accept else 'FAIL'}] {line}")
     if len(bad) > 8:
@@ -624,6 +680,7 @@ def history_unchanged(years, series, inflation, path=None, accept=False):
                  "past figures (Damodaran does now and then), or a method change is deliberate, "
                  f"review the changes above, re-run with {ACCEPT_FLAG} and commit the regenerated data.")
     print(f"  [ACCEPTED] {len(bad)} change(s) to shipped history ({ACCEPT_FLAG})")
+    return moved
 
 
 def emit(years, series, inflation, validation=None, shiller_url=None):
@@ -713,10 +770,9 @@ def main():
     print("Parsing Damodaran (1928+) + CPI-U from Shiller's workbook...")
     years28, series28 = parse_damodaran(dam)
     infl_cpi = dec_dec_inflation(december_cpi(wb, bls))
-    keep = [i for i, y in enumerate(years28) if y in infl_cpi]  # need CPI for each return year
-    dropped = [y for y in years28 if y not in infl_cpi and y > max(infl_cpi, default=0)]
-    if dropped:
-        print(f"  waiting on a final December CPI for {dropped}; leaving it out for now")
+    keep, waits = usable_years(years28, series28, infl_cpi, last_published())
+    for y, what in waits.items():
+        print(f"  leaving {y} out for now: it waits for {what}")
     years28 = [years28[i] for i in keep]
     for k in series28:
         series28[k] = [series28[k][i] for i in keep]

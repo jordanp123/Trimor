@@ -292,9 +292,12 @@ the kernel ends everything it started.
   it doesn't, the run ends in `ABORTED`. It never downloads without it.
 - **Before anything is published**, the files are copied to a folder the download can't
   enter, and `tools/only_data.py` checks that those copies hold data and nothing else.
-  Two of them run as scripts in every visitor's browser.
+  Two of them run as scripts in every visitor's browser. It also compares the figures
+  with the committed ones once more, since a download that somebody has taken over would
+  skip its own checks. Its findings stand just above the closing line of the log, for
+  example `data: 1871-2025, checked again after the download`.
 
-The Docker `update.sh` does all this too, except for that first check.
+The Docker `update.sh` does all this too, except for the check before the download.
 
 This needs no setting up, and no more IDs than the containers need already. Every run
 logs `data download: set apart, under user ID 60000`. If something is wrong, the log
@@ -307,6 +310,7 @@ can say:
 | `the data download could read …` | That file or a folder above it is open to other users. `chmod 750 ~` and `chmod 700 ~/.config/webswr` close them. |
 | `already runs under ID 60000` | Another container of this account uses that ID. Change `APART_ID` in `deploy/bin/webswr-update.sh`. |
 | `holds something other than data` | The download produced a file it never should. Nothing was published. Find out why before the next run. |
+| `holds other figures than it should` | The download let figures through that its own checks should have refused (the lines above name them). Nothing was published. Treat it like the one above. |
 
 ## The tunnel's network
 

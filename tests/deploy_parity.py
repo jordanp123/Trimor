@@ -279,8 +279,8 @@ for label, needle in (
 # neither a comment nor a second copy can satisfy (or hide) one.
 #   - podman checks that the download is set apart before it downloads anything;
 #   - fetch_data before fetch_cape: CAPE aligns to its year axis;
-#   - the files are copied out of the download's reach, then checked to hold only data,
-#     and then published from that copy;
+#   - the files are copied out of the download's reach, then checked to hold only data
+#     and the figures they should, and then published from that copy;
 #   - the filters in use are set aside before the new ones overwrite them (docker), or
 #     each new one goes in just before its container is checked (podman);
 #   - podman notes its last-good images before the pull and build take their names;
@@ -288,9 +288,11 @@ for label, needle in (
 #   - the base image's age is read after the build has fetched it and before the
 #     prune can delete it (tests/base_image_age_test.sh runs that check);
 #   - nothing is pruned until both containers have proved themselves;
-#   - the age is reported beside the OK line, where it can't scroll away.
-COPY_BACK = ["  if [ -f \"$FETCHDIR/run/$f\" ]; then cp -P \"$FETCHDIR/run/$f\" \"$FETCHDIR/out/$f\"; fi\n",
-             "python3 -I \"$CHECKOUT/tools/only_data.py\" \"$FETCHDIR/out\"\n", "  cp \"$FETCHDIR/out/$f\" \"$BASE/$f\"\n"]
+#   - what the check of the data had to say and the age are reported beside the OK line,
+#     where they can't scroll away.
+COPY_BACK = ["  if [ ! -h \"$FETCHDIR/run/${f%/*}\" ] && [ -f \"$FETCHDIR/run/$f\" ]; then cp -P \"$FETCHDIR/run/$f\" \"$FETCHDIR/out/$f\"; fi\n",
+             "DATA_REPORT=\"$(python3 -I \"$CHECKOUT/tools/only_data.py\" \"$FETCHDIR/out\")\"\n", "  cp \"$FETCHDIR/out/$f\" \"$BASE/$f\"\n"]
+REPORTS = ["echo \"$DATA_REPORT\"\n", "echo \"$BASE_REPORT\"\n"]
 ORDER = {
     "docker": (d_sh, [
         "for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do\n", "cp -r \"$CHECKOUT_DIR\"/* \"$BASE/\"\n",
@@ -298,7 +300,7 @@ ORDER = {
         "apart python3 fetch_data.py", "apart python3 fetch_cape.py", *COPY_BACK,
         "SITE_GOOD=", "docker compose pull\n", "docker compose build --pull\n",
         "put_live docker website ", "put_live docker cloudflare_tunnel ",
-        "BASE_REPORT=\"$(base_image_report docker ", "docker system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
+        "BASE_REPORT=\"$(base_image_report docker ", "docker system prune -f -a\n", *REPORTS]),
     "podman": (p_sh, [
         "if [ \"$(apart id -u || true)\" != \"$APART_ID\" ]", "for f in \"$SIGNERS\" ",
         "apart python3 fetch_data.py", "apart python3 fetch_cape.py", *COPY_BACK,
@@ -306,7 +308,7 @@ ORDER = {
         "podman pull ", "podman build --pull ", "systemctl --user daemon-reload\n",
         "bring_in \"$SITE_FILTER\"\n", "put_live podman \"$SITE_UNIT\" ",
         "bring_in \"$TUNNEL_FILTER\"\n", "put_live podman \"$TUNNEL_UNIT\" ",
-        "BASE_REPORT=\"$(base_image_report podman ", "podman system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
+        "BASE_REPORT=\"$(base_image_report podman ", "podman system prune -f -a\n", *REPORTS]),
 }
 for label, (sh, steps) in ORDER.items():
     at = [sh.find("\n" + step) if sh.count("\n" + step) == 1 else -1 for step in steps]

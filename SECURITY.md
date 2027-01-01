@@ -172,8 +172,11 @@ fail. Run it all with `sh tests/run.sh`.
   to figures it has already shipped (every series, and the CAPE history) until
   an operator reviews and accepts it: a source that rewrote the past — by
   mistake or because someone got into it — would otherwise bend every result.
-  The newest year, which has no shipped value yet, must sit inside a plausible
-  range for its series. Big ERN's sheet may move today's CAPE only within a
+  One figure may move: real estate in the newest year shipped, an estimate that the
+  source corrects a year later, by up to two percentage points from the committed
+  value, and the log reports it. A year with no shipped value yet must have a figure
+  for every series, each inside a plausible range; until it does, it is left out.
+  Big ERN's sheet may move today's CAPE only within a
   margin that widens with the age of Shiller's newest data. One URL is
   not pinned: each upload of Robert Shiller's workbook gets a new address, so
   `tools/shiller.py` reads it from his page, and accepts it only on the pinned
@@ -220,9 +223,13 @@ nothing it starts can outlive it and change the files later, and it can't make
 namespaces, which many kernel break-outs need. Two of the resulting files run as
 scripts in every visitor's browser, so `tools/only_data.py` refuses them unless they
 are comments, one assignment of plain JSON and, for the CAPE file, one fixed line. It
-checks the copies that are then published, which the download can't reach. What is
-left: that ID can still use the network, and false but plausible numbers are for the
-history and range checks above to catch. `tests/only_data_test.py`,
+also repeats the history and range checks above, against the committed data, because a
+download that somebody has taken over would skip its own. It works on the copies that
+are then published, which the download can't reach. What is left: that ID can still use
+the network, the server's own services included, and where there is nothing to compare
+with, false but plausible numbers would pass. Those are a year that isn't in the
+committed data yet, real estate's newest year within its two points, today's CAPE and
+the last three years of its history. `tests/only_data_test.py`,
 `tests/set_apart_test.py` and `tests/update_run_test.sh` cover this.
 
 **A base image that stops being updated is reported.** The nightly rebuild pulls

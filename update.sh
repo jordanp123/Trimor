@@ -481,21 +481,24 @@ apart python3 fetch_cape.py --refresh
 # Byte-identical in update.sh and deploy/bin/webswr-update.sh: deploy_parity.py
 # compares the two copies.
 #
-# Take only the files expected, and never a link: nothing the download did may lead to
-# another file being published. What gets checked, and then published, is a copy in a
-# folder that the download can't enter, so it is the same file both times.
+# Take only the files expected, and never through a link, be it the file or its folder:
+# nothing the download did may lead to another file being published. What gets checked,
+# and then published, is a copy in a folder that the download can't enter, so it is the
+# same file both times.
 cd "$BASE"
 mkdir -m 700 "$FETCHDIR/out" "$FETCHDIR/out/js" "$FETCHDIR/out/data"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  if [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$FETCHDIR/out/$f"; fi
+  if [ ! -h "$FETCHDIR/run/${f%/*}" ] && [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$FETCHDIR/out/$f"; fi
   if [ -h "$FETCHDIR/out/$f" ] || [ ! -f "$FETCHDIR/out/$f" ]; then
     echo "FATAL: fetch output $f is missing or not a regular file" >&2
     false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
 done
 # The two .js files run in every visitor's browser, so they must hold data and nothing
-# else. (This is the checkout's own, signed copy of the check.)
-python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/out"
+# else, and the figures already published must not have changed: the download checks that
+# too, but not if somebody has taken it over. (This is the checkout's own, signed copy of
+# the check.) What it reports is logged beside the OK line, where it can't scroll away.
+DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/out")"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
   cp "$FETCHDIR/out/$f" "$BASE/$f"
 done
@@ -561,6 +564,7 @@ BASE_REPORT="$(base_image_report docker "$BASE_IMAGE")"
 
 docker system prune -f -a
 
+echo "$DATA_REPORT"
 echo "$BASE_REPORT"
 printf '%s' "$NOT_CHECKED"
 case "$NOT_CHECKED$BASE_REPORT" in
