@@ -138,7 +138,8 @@ situations, such as a new image that crashes, one that tries to forge the log,
 or a new filter that gets in a program's way. No test needs Podman or Docker, so
 they can't show how the real ones behave: `deploy/seccomp/try.sh` does that for
 the filters, on the server. (One uses Podman where it is installed: whether the
-nightly download really is cut off can't be tried without extra user IDs.)
+nightly download really is cut off, and ends when the script does, can't be tried
+without extra user IDs.)
 
 ## How the data is built
 

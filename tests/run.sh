@@ -57,9 +57,9 @@ echo "== data files hold nothing but data, and the figures they should =="
 if python3 "$DIR/tests/only_data_test.py"; then :; else fail=1; fi
 echo ""
 
-# The download that makes those files must leave nothing running and be unable to make
-# namespaces. Tries that for real as root or with podman; without either, only that the
-# download is then refused.
+# The download that makes those files must leave nothing running, also when update.sh is
+# ended half-way, and be unable to make namespaces. Tries that for real as root or with
+# podman; without either, only that the download is then refused.
 echo "== the data download's own process space =="
 if python3 "$DIR/tests/set_apart_test.py"; then :; else fail=1; fi
 echo ""

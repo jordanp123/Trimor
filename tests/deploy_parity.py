@@ -267,12 +267,19 @@ for label, needle in (
     ("refuses a hostile SUBPATH", r"SUBPATH must be a plain path segment"),
     ("fetches into a throwaway staging dir", r"mktemp -d"),
     ("refuses symlinked fetch output", r"is missing or not a regular file"),
-    ("runs the fetchers under an ID and in a process space of their own, unable to gain privileges",
+    ("runs the fetchers under an ID and in a process space of their own, unable to gain privileges, with none of its environment",
      r'python3 -I "\$CHECKOUT/tools/set_apart\.py" "\$(\w+)" \\\n *setpriv --reuid="\$\1" --regid="\$\1" --clear-groups \\\n'
-     r" *--no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep "),
+     r' *--no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep \\\n'
+     r' *env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="\$FETCHDIR/run" LC_ALL=C.UTF-8 "\$@"\n'),
 ):
     check(re.search(needle, d_sh) and re.search(needle, p_sh),
           "both scripts: %s" % label)
+
+# However a run ends, its download ends with it. Podman's has an ID that nobody else
+# uses; docker's may not, so there the kernel is asked to do it (set_apart_test.py tries it).
+check('\nend_apart() { podman unshare pkill -KILL -U "$APART_ID" ||' in p_sh and "\ntrap 'end_apart || true; " in p_sh
+      and '\n  setpriv --pdeathsig=KILL python3 -I "$CHECKOUT/tools/set_apart.py" ' in d_sh and "\ntrap 'end_apart; rm -rf " in d_sh,
+      "neither script leaves a download running behind")
 
 # Ordering invariants -- the failsafes that make a broken deploy survivable. Every
 # step is matched at the start of a line and must be there exactly once, so

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""What tools/set_apart.py promises about the nightly data download, tried for real.
+"""What tools/set_apart.py promises about the nightly data download, tried for real, and
+how update.sh uses it. (deploy/bin/webswr-update.sh checks its own way of doing so every
+night, before it downloads anything.)
 
 That takes root, or a podman that gives this account extra user IDs; otherwise only the
 refusals can be tried, and the rest is reported as not tried. Nothing is downloaded.
 """
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -102,6 +106,49 @@ time.sleep(0.2)
         time.sleep(2.5)
         check(os.path.exists(late), "(and without set_apart.py, it does)")
         subprocess.run([*root, "rm", "-f", late])
+
+    # The lines of update.sh, which runs as root, in a script that gets ended half-way.
+    with open(os.path.join(os.path.dirname(TOOL), os.pardir, "update.sh"), encoding="utf-8") as fh:
+        text = fh.read()
+    lines = [re.search(r"^%s.*?%s\n" % edges, text, re.M | re.S) for edges in
+             ((r"apart\(\) \{", r"^\}"), (r"end_apart\(\) \{", r"\}"), (r"trap 'end_apart", r"EXIT"))]
+    check(all(lines), "update.sh's own lines for it are found")
+    script = """
+set -eEu; export SECRET=1; CHECKOUT=$1 FETCH_UID=%s FETCHDIR=$2; echo $$ > "$2.pid"
+""" % ID + "".join(m.group(0) for m in lines if m) + """
+if [ "$3" = env ]; then apart python3 -I -c 'import os; print(sorted(os.environ.items()))'; exit; fi
+apart python3 -I -c 'if True:
+    import os, time
+    if os.fork() == 0: os.setsid()
+    while True: open("%d" % os.getpid(), "a").write("."); time.sleep(0.1)'
+"""
+    for how in ("env", "TERM", "KILL"):
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o755)
+            work = os.path.join(d, "work")
+            os.mkdir(work)
+            os.chmod(work, 0o777)
+            p = subprocess.Popen([*root, "bash", "-c", 'cd "$2"; . /dev/fd/3 3<<< "$0"', script, os.path.join(os.path.dirname(TOOL), os.pardir), work, how],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+            if how == "env":
+                out = p.communicate(timeout=60)
+                check(out[0] == "[('HOME', '%s/run'), ('LC_ALL', 'C.UTF-8'), ('PATH', '/usr/local/bin:/usr/bin:/bin')]\n" % work,
+                      "update.sh's download gets none of that script's environment", out)
+                continue
+            sizes = lambda: [os.path.getsize(os.path.join(work, f)) for f in os.listdir(work)] if os.path.isdir(work) else None
+            end = time.time() + 30
+            while len(sizes()) < 2 and p.poll() is None and time.time() < end:
+                time.sleep(0.1)
+            both = len(sizes())
+            with open(work + ".pid") as fh:
+                os.kill(int(fh.read()), getattr(signal, "SIG" + how))
+            p.wait(timeout=60)
+            time.sleep(0.5)
+            left = sizes()
+            time.sleep(1)
+            check(both == 2 and p.returncode != 0 and sizes() == left and (left is None or how == "KILL"),
+                  "if update.sh is ended by SIG%s, so is its download%s" % (how, "" if how == "KILL" else ", and its folder is gone"), (both, p.returncode, left, sizes()))
+            subprocess.run([*root, "rm", "-rf", work])
 
     r = run(ID, *SETPRIV, "sh", "-c", "kill -TERM 1; echo going on; exec /no/such/command", root=root)
     check(r.returncode == 127 and r.stdout == "going on\n", "a command that fails is a failure", r)

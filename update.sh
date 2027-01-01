@@ -460,13 +460,21 @@ cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 # They also get a process space of their own (tools/set_apart.py, the checkout's signed
 # copy), so nothing they start outlives them, and they can't make themselves root of a
 # namespace to get at more of the kernel.
+# Nor do they get anything of this script's environment. And should this script be ended
+# in the middle, so are they: --pdeathsig=KILL has the kernel see to that.
 apart() {
-  python3 -I "$CHECKOUT/tools/set_apart.py" "$FETCH_UID" \
+  setpriv --pdeathsig=KILL python3 -I "$CHECKOUT/tools/set_apart.py" "$FETCH_UID" \
     setpriv --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups \
-    --no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep "$@"
+    --no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$FETCHDIR/run" LC_ALL=C.UTF-8 "$@"
 }
 FETCHDIR="$(mktemp -d /tmp/webswr-fetch.XXXXXX)"
-trap 'rm -rf "$FETCHDIR"' EXIT
+# end_apart -- end a download that is still running: it is a child of this script, and
+# everything it started ends with it. (Not by user ID: others may run as FETCH_UID too.)
+# The second is for the kernel to clear up, so that nothing writes to the folder any more.
+end_apart() { if pkill -KILL -P $$ -f tools/set_apart.py; then sleep 1; fi; }
+# However this run ends, nothing of the download stays behind.
+trap 'end_apart; rm -rf "$FETCHDIR"' EXIT
 mkdir -p "$FETCHDIR/run/js"
 cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/"
 rm -rf "$FETCHDIR/run/tools/.cache" # always fetch fresh; no stale cache in the sandbox
