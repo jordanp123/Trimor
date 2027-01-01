@@ -166,8 +166,8 @@ fail. Run it all with `sh tests/run.sh`.
   server-side cron) before the image is built. It fetches only pinned public
   sources over certificate-verified HTTPS with redirects refused and response
   sizes capped, validates the parsed numbers against independent anchors,
-  writes atomically, and exits non-zero on any doubt — so a failed fetch skips
-  the rebuild and the site keeps serving the last-known-good data. Because the
+  writes atomically, and exits non-zero on any doubt — so nothing of a failed
+  fetch is published, and the site keeps its last-known-good data. Because the
   data reaches visitors with no person in the loop, it also refuses any change
   to figures it has already shipped (every series, and the CAPE history) until
   an operator reviews and accepts it: a source that rewrote the past — by
@@ -213,24 +213,36 @@ signed, unsigned and foreign-signed commits. Setup: "Signed commits" in
 `deploy/README.md`.
 
 **The data download is set apart.** The download scripts parse what other people's
-servers send, so a flaw in that parsing must not open up the rest. Both update
-scripts run them under a user ID that owns only a throwaway folder (`FETCH_UID` under
-Docker, one of the account's spare container IDs under Podman), without privileges.
-It can't read the tunnel token or change the list of trusted keys or the update
-script. The Podman script checks that before it downloads anything, and stops if it
-isn't so. The download also gets a process space of its own (`tools/set_apart.py`):
-nothing it starts can outlive it and change the files later, and it can't make
-namespaces, which many kernel break-outs need. Two of the resulting files run as
-scripts in every visitor's browser, so `tools/only_data.py` refuses them unless they
-are comments, one assignment of plain JSON and, for the CAPE file, one fixed line. It
-also repeats the history and range checks above, against the committed data, because a
-download that somebody has taken over would skip its own. It works on the copies that
-are then published, which the download can't reach. What is left: that ID can still use
-the network, the server's own services included, and where there is nothing to compare
-with, false but plausible numbers would pass. Those are a year that isn't in the
-committed data yet, real estate's newest year within its two points, today's CAPE and
-the last three years of its history. `tests/only_data_test.py`,
-`tests/set_apart_test.py` and `tests/update_run_test.sh` cover this.
+servers send, so a flaw in that parsing must not open up the rest. Both update scripts
+run them under a user ID that owns only a throwaway folder (`FETCH_UID` under Docker,
+one of the account's spare container IDs under Podman), without privileges. It can't
+read the tunnel token or change the list of trusted keys or the update script. The
+Podman script checks that before it downloads anything, and does without the download
+if it isn't so. The download also gets a process space of its own
+(`tools/set_apart.py`): nothing it starts can outlive it and change the files later,
+and it can't make namespaces, which many kernel break-outs need. Two of the resulting
+files run as scripts in every visitor's browser, so `tools/only_data.py` refuses them
+unless they are comments, one assignment of plain JSON and, for the CAPE file, one
+fixed line. It also repeats the history and range checks above, against the committed
+data, because a download that somebody has taken over would skip its own, and it
+refuses files dated in the future, with which the page's notice about old data would
+never appear. It works on the copies that are then published, which the download can't
+reach. What is left: that ID can still use the network, the server's own services
+included, and where there is nothing to compare with, false but plausible numbers
+would pass. Those are a year that isn't in the committed data yet, real estate's
+newest year within its two points, today's CAPE and the last three years of its
+history. `tests/only_data_test.py`, `tests/set_apart_test.py` and
+`tests/update_run_test.sh` cover this.
+
+**Trouble with the data doesn't hold up security updates.** If a source is offline, a check
+refuses a figure, or the download can't be set apart or takes too long, nothing of it is
+used, and the nightly run goes on: nginx, cloudflared and new signed commits still go
+live. The new image then gets the data of the last one that worked, which passes through
+`tools/only_data.py` again, or the signed repository's if that is newer or the site's
+fails. The log's last line says `DATA NOT UPDATED` instead of `OK` and the job counts as
+failed, so this can't pass for a full success, and the data keeps its date, so the page
+still says so once it is more than three days old. Only the data gets this treatment: a
+commit that isn't signed by a trusted key stops the run before anything is changed.
 
 **A base image that stops being updated is reported.** The nightly rebuild pulls
 the nginx image afresh, but that brings security fixes only while its publisher
@@ -283,12 +295,12 @@ worked are put back and the run ends in `ABORTED`. A restart of the server start
 images that passed, and builds or downloads nothing. The container that asks the site
 for a page runs the image on trial, so it is locked in like the others and gets 30
 seconds. `tests/update_run_test.sh` runs both update scripts from start to finish
-through more than 30 situations, with stand-ins for Podman and Docker.
+through more than 50 situations, with stand-ins for Podman and Docker.
 
 **What an image says or asks for is not trusted either.** The log of a run quotes a
 container that doesn't work. Such text is cut short, stripped of control characters
 (which a terminal would obey) and marked as the container's, so it can neither fill
-the log nor pass for an `=== OK` line. An image also names the folder its program
+the log nor pass for the run's closing line. An image also names the folder its program
 starts in, and Podman before 5.7.1 could be made to create an empty one outside the
 container that way. Here that folder is fixed (`/`).
 

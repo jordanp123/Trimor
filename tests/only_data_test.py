@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """tools/only_data.py: the site's real data files pass. A file with anything that a browser
 would run, however it is slipped in, is refused, and so are false figures, which a download
-that was taken over could leave without its own checks ever running. No network."""
+that was taken over could leave without its own checks ever running. The same goes for the
+data that the site has already, which a run without a good download uses. No network."""
 import json
 import os
 import subprocess
 import sys
 import tempfile
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES = ("js/market-data.js", "js/cape-data.js", "data/market-data.json")
@@ -17,23 +18,26 @@ for name in FILES:
         REAL[name] = fh.read()
 MARKET, CAPE, JSON = FILES
 KEY = {MARKET: "market", CAPE: "cape", JSON: "json"}   # what case() calls them
+START = {None: "\nFATAL: ", "repository": "\nFATAL: ", "site": "\nthe data that the site has now can't be used: "}
 fails = 0
 
 
-def case(label, accepted=False, says="", **changed):
+def case(label, accepted=False, says="", source=None, **changed):
     """only_data.py on the real files with some `changed` must accept or refuse them, and
-    its message must contain `says`."""
+    its message must contain `says`. A file changed to None isn't there."""
     global fails
     with tempfile.TemporaryDirectory() as folder:
         for name in FILES:
             path = os.path.join(folder, name)
             os.makedirs(os.path.dirname(path), exist_ok=True)
+            if changed.get(KEY[name], "") is None:
+                continue
             with open(path, "w", encoding="utf-8", newline="") as fh:
                 fh.write(changed.get(KEY[name], REAL[name]))
-        run = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "only_data.py"), folder],
+        run = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "only_data.py"), folder, *([source] if source else [])],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     said = run.stderr.decode()
-    good = run.returncode == 0 if accepted else run.returncode == 1 and "\nFATAL: " in "\n" + said and "Traceback" not in said
+    good = run.returncode == 0 if accepted else run.returncode == 1 and START[source] in "\n" + said and "Traceback" not in said
     good = good and says in run.stdout.decode() + said
     print("  %s: %s%s" % ("ok" if good else "FAIL", label, "" if good else " -- " + run.stdout.decode()[-300:] + said[-300:]))
     fails += not good
@@ -140,6 +144,34 @@ case("CAPE years that aren't the market's are refused", says="not those of the m
 for label, new in (("of 2", {"betterCape": 2}), ("far from the standard one", {"betterCape": 15}), ("that is a word", {"betterCape": "33"}),
                    ("that is missing", {"betterCape": None}), ("from two sources that disagree", {"ernCape1": 20.0, "betterCape": 17.5})):
     case("a CAPE for today %s is refused" % label, says="today's", **cape(lambda d: d["latest"].update(new)))
+
+
+# The date in the files. The page goes by it when it says that its data is old.
+def dated(day):
+    """All three files, as if made on `day` (a date, or whatever else stands there)."""
+    change = lambda d: d["meta"].update(generated=day.isoformat() if isinstance(day, date) else day)
+    return dict(market(change), **cape(change))
+
+
+TODAY = datetime.now(timezone.utc).date()
+case("today's date passes", accepted=True, **dated(TODAY))
+case("a date in the future is refused, or the page would never call its data old", says="lies in the future", **dated(TODAY + timedelta(days=2)))
+case("...in the CAPE file too", says="%s %s" % (CAPE, OTHER), cape=dated(TODAY + timedelta(days=400))["cape"])
+for what in (None, 20270101, "soon", "2027-02-30", "20270101", ["2027-01-01"]):
+    case("%r instead of a date is refused" % (what,), says=MARKET, market=dated(what)["market"], json=dated(what)["json"])
+
+# What the site has already, on a day without a good download: only the two .js files.
+HAD = dict(source="site", json=None)
+AGE = "(%d days ago), " % (TODAY - date.fromisoformat(DATA["meta"]["generated"])).days
+case("the data that the site has already passes, and its age is given", accepted=True, says=AGE + "which the site had already", **HAD)
+case("...also if it is newer than the repository's", accepted=True, says="(0 days ago), ", **dict(dated(TODAY), **HAD))
+case("...but not if it is older", says="and the repository has it from", **dict(dated(date(2026, 1, 1)), **HAD))
+case("...not even one of the two files", says=CAPE, cape=dated(date(2026, 1, 1))["cape"], **HAD)
+case("...nor if it is a program", says="other than data", market="alert(1)", **HAD)
+case("...nor if the repository's figures have changed since", says="bonds 1982", **dict(market(put("bonds", 1982, lambda v: v + 0.001)), **HAD))
+case("...nor if it is missing", cape=None, **HAD)
+case("a download without its .json file is still refused", says=JSON, json=None)
+case("the repository's own data passes, and its age is given", accepted=True, says=AGE + "from the repository", source="repository")
 
 
 def next_year(**figures):

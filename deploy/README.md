@@ -214,9 +214,20 @@ run.
 
 ```sh
 tac ~/webswr/update.log | sed '/=== update run started/q' | tac   # only the latest run
-grep -hE '=== OK|ABORTED' $(ls -tr ~/webswr/logs/*.log) | tail -30 # one line per run
+grep -hE '=== (OK|DATA|ABORTED)' $(ls -tr ~/webswr/logs/*.log) | tail -30 # one line per run
 ls ~/webswr/logs                                                  # earlier weeks
 ```
+
+**The last line of a run** says how it went:
+
+| Last line | Meaning |
+|---|---|
+| `=== OK …` | Everything is up to date: images, site code and data. |
+| `=== DATA NOT UPDATED (exit 3) …` | Images and site code are up to date, and nginx and the tunnel work. The data is still the last good one. A few lines further up, `!! THE DATA WAS NOT UPDATED:` says why. |
+| `=== ABORTED …` | The run stopped. The site and the tunnel run on what worked before, as the log says. If the data had failed as well, the line adds `and the data was not updated`. |
+
+`, with a WARNING (line above)` in one of the first two means what it says. systemd shows
+the job as failed after the last two (`systemctl --user --failed`), until a run succeeds.
 
 **A new image or filter has to prove itself.** A container can start on it and still
 not work, so the script keeps looking: the container has to stay up, and it has to
@@ -244,21 +255,39 @@ first, and the tunnel is left alone if the site fails. What to know about it:
   `WARNING … could not be checked`. A new filter then stays on trial: until a check
   succeeds, a later run can still go back to the old one.
 
-If the refresh stops (a source goes away, a history check refuses a download, a
-commit fails the signature gate), the site keeps serving its last good build,
-and once that build's data is more than three days old the page itself shows a
-notice that its automatic update has probably stopped. The journal above says
-why.
+**If only the data fails**, the rest goes on. A source may be offline, a check may refuse
+a figure, or the download can't be [set apart](#the-data-download-is-set-apart). None of
+these is a reason to put off a security update, so nginx, the tunnel and new signed
+commits still go live, with the usual checks and the same way back. Nothing of the failed
+download is used. The new site image gets the data that the site has now, which the script
+takes from the last image that worked and checks again. If that data fails the check, is
+older than the repository's or doesn't exist yet, it takes the repository's, and if that
+fails too, the run ends in `ABORTED`. The log says which one it was:
+
+```
+!! THE DATA WAS NOT UPDATED: the market data could not be downloaded, or was refused. …
+data: 1871-2025, downloaded on 2026-12-30 (2 days ago), which the site had already
+=== DATA NOT UPDATED (exit 3) 2027-01-01T09:04:11Z; images and site code are up to date ===
+```
+
+A night or two of this is usually a source that is down. If the lines above name figures
+that changed, look at them: [Once a year](../README.md#once-a-year) says what to do.
+
+**If a commit fails the signature gate**, or GitHub can't be reached, the run stops before
+it changes anything, and the site keeps serving its last good build.
+
+In both cases the data keeps its date, so once it is more than three days old the page
+itself shows a notice that its automatic update has probably stopped.
 
 Every run also logs how long ago the nginx base image was last rebuilt. That
 normally happens weekly, so once it is more than 30 days the line becomes a
-`WARNING` and the closing `=== OK` line repeats it: the image has probably moved
+`WARNING` and the closing line repeats it: the image has probably moved
 or been retired, and pulling it no longer brings security fixes. The deploy
 itself carries on. The warning only goes to the log, because the public page is
 no place to announce it, so look now and then:
 
 ```sh
-grep -E 'base image|=== OK|ABORTED' ~/webswr/update.log | tail -2
+grep -E 'base image|=== (OK|DATA|ABORTED)' ~/webswr/update.log | tail -2
 ```
 
 A commit by itself never changes the installed script, units or filters. When one
@@ -289,19 +318,24 @@ the kernel ends everything it started.
 - **It still can reach** the internet, your local network, services on the server itself
   such as SSH, and files that every user of the server may read.
 - **Before anything is downloaded**, the script checks that the separation works. If
-  it doesn't, the run ends in `ABORTED`. It never downloads without it.
+  it doesn't, there is no download, and the run goes on [without new
+  data](#the-daily-refresh).
+- **It can't hold up the run.** Each of the two scripts has eight minutes, and is ended
+  with everything it started if it takes longer.
 - **Before anything is published**, the files are copied to a folder the download can't
   enter, and `tools/only_data.py` checks that those copies hold data and nothing else.
   Two of them run as scripts in every visitor's browser. It also compares the figures
   with the committed ones once more, since a download that somebody has taken over would
-  skip its own checks. Its findings stand just above the closing line of the log, for
-  example `data: 1871-2025, checked again after the download`.
+  skip its own checks, and the date in the files must not lie ahead, or the page could not
+  tell later that its data is old. The findings stand just above the closing line of the
+  log, for example `data: 1871-2025, checked again after the download`.
 
 The Docker `update.sh` does all this too, except for the check before the download.
 
 This needs no setting up, and no more IDs than the containers need already. Every run
 logs `data download: set apart, under user ID 60000`. If something is wrong, the log
-can say:
+can say one of these. In each case the run went on without new data, and nothing of the
+download was published:
 
 | Message | Meaning |
 |---|---|
@@ -309,8 +343,10 @@ can say:
 | `chown: … Invalid argument` | The same: the account has fewer than 60000 extra IDs. |
 | `the data download could read …` | That file or a folder above it is open to other users. `chmod 750 ~` and `chmod 700 ~/.config/webswr` close them. |
 | `already runs under ID 60000` | Another container of this account uses that ID. Change `APART_ID` in `deploy/bin/webswr-update.sh`. |
-| `holds something other than data` | The download produced a file it never should. Nothing was published. Find out why before the next run. |
-| `holds other figures than it should` | The download let figures through that its own checks should have refused (the lines above name them). Nothing was published. Treat it like the one above. |
+| `holds something other than data` | The download produced a file it never should. Find out why before the next run. |
+| `holds other figures than it should` | The download let figures through that its own checks should have refused (the lines above name them). Treat it like the one above. |
+| `it took longer than 480 seconds` | A source sends its data very slowly, or a script hangs. Look again after the next run. |
+| `the data that the site has now can't be used` | Said only when there is no new data. The reason follows, and the run used the repository's data instead. |
 
 ## The tunnel's network
 
@@ -424,10 +460,10 @@ contains them has to be on the server already.
    ```
 
    Afterwards, read the end of the log. You want `running and working` twice, then
-   `=== OK`:
+   `=== OK` (or `=== DATA NOT UPDATED`, which has nothing to do with the filters):
 
    ```sh
-   grep -E 'new system-call|running and working|FATAL|WARNING|=== OK|ABORTED' ~/webswr/update.log | tail -5
+   grep -E 'new system-call|running and working|FATAL|WARNING|=== (OK|DATA|ABORTED)' ~/webswr/update.log | tail -5
    ```
 
 4. Check that they are in force. The first command should list the two `.json` files
@@ -662,7 +698,7 @@ predates the gate:
 
    ```sh
    systemctl --user start webswr-update.service
-   grep -E 'signed-commit gate|FATAL|=== OK|ABORTED' ~/webswr/update.log | tail -3
+   grep -E 'signed-commit gate|FATAL|=== (OK|DATA|ABORTED)' ~/webswr/update.log | tail -3
    ```
 
    You want `signed-commit gate: no new commits; staying at …` followed by

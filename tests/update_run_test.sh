@@ -9,6 +9,8 @@
 # the real install.sh, so this also checks that every unit finds its filter file, and
 # that a new filter waits there until the script can check it. Whatever an image does or
 # prints, a check comes to an end, and the log stays readable and speaks for itself.
+# Whatever goes wrong with the data, both images are updated all the same, and the site
+# gets the data it had, or the repository's, and never a file that was refused.
 #
 # What it can't prove: that the real podman and docker behave like the stand-ins.
 # Those refuse any command they don't know, so a new one has to be added here.
@@ -31,6 +33,8 @@ mkdir -p "$T/bin" "$T/up/tools" "$T/up/js" "$T/up/data" "$T/up/css" "$T/up/tests
 # $W is one scenario's world:
 #   clock          seconds, moved on only by `sleep`
 #   names/NAME     which image a name points at
+#   content/ID     the site's two data files in that image. The first line of each says
+#                  where it comes from: what the site had, a download or the repository
 #   images/ID      how that image behaves: ok, late (works after 30 s), nostart,
 #                  dies (after 7 s), loops (restarts every 4 s), mute (runs but
 #                  doesn't work), blind (the check can't be run), hangs (the check
@@ -139,6 +143,18 @@ base_built() { # `image inspect`, asked by the age check
   if [ "$1" = "$base" ] && [ -f "$W/base" ]; then echo "[{\"Created\": \"$(date -u +%Y-%m-%dT%H:%M:%S).5Z\"}]"
   else echo '[]'; echo "image not known" >&2; exit 125; fi
 }
+make_image() { # what a build of the site leaves: its data files are those in the webroot
+  rm -rf "$W/content/site-new"; cp -R "$HOME/webswr/js" "$W/content/site-new"
+}
+from_image() { # create, cp and rm, for a container that only serves to get at an image's files
+  case "$*" in
+    "create --pull=never --network=none "*) image "$4" || { echo "Error: $4: image not known" >&2; exit 125; }
+      : > "$W/checks/from-$id"; echo "from-$id" ;;
+    "cp from-"*) f=${2%%:*}; [ -e "$W/checks/$f" ] && [ "${2#*:/usr/share/nginx/html/webswr/}" != "$2" ] || odd "$@"
+      cp "$W/content/${f#from-}/${2##*/}" "$3" ;;
+    "rm from-"*) rm "$W/checks/$2"; echo "$2" ;;
+  esac
+}
 prune() { # what no container uses goes; docker also strips an image in use down to one name
   rm -f "$W/base"; used=" "
   for p in "$W"/parts/*; do look "${p##*/}" && used="$used$id "; done
@@ -165,11 +181,12 @@ case "$*" in
   "pull $tunnel") point "$tunnel" tunnel-new; echo tunnel-new ;;
   "build --pull --network=none --cap-drop=ALL --build-arg SUBPATH=webswr -t $site $HOME/webswr")
     [ ! -f "$W/build-fails" ] || { echo "Error: building" >&2; exit 1; }
-    : > "$W/base"; point "$site" site-new ;;
+    : > "$W/base"; make_image; point "$site" site-new ;;
   "ps -q --no-trunc --filter label=PODMAN_SYSTEMD_UNIT="*) look "${5#label=PODMAN_SYSTEMD_UNIT=}" && echo "$cid"; exit 0 ;;
   "inspect -f "*) inspect "$3" "$4" ;;
   "run "*) shift; probe_site webswr-website.service "$@" ;;
   "rm -f webswr-check-"*) rm -f "$W/checks/$3" ;;
+  "create "*|"cp "*|"rm from-"*) from_image "$@" ;;
   "exec "*) shift; probe_tunnel webswr-cloudflared.service "$@" ;;
   "images --format "*) grep . "$W"/names/* | sed 's/.*names.//' ;;
   "system prune -f -a") prune ;;
@@ -206,7 +223,7 @@ case "$*" in
   "ps --format {{.Names}}") ;;
   "compose config --images "*) name "$4" ;;
   "compose pull") point cloudflare/cloudflared tunnel-new ;;
-  "compose build --pull") [ ! -f "$W/build-fails" ] || { echo "failed to solve" >&2; exit 1; }; point webswr-website site-new ;;
+  "compose build --pull") [ ! -f "$W/build-fails" ] || { echo "failed to solve" >&2; exit 1; }; make_image; point webswr-website site-new ;;
   "compose up -d --force-recreate "*) start "$5" "$(name "$5")" ;;
   "compose ps -q "*) look "$4" && echo "$cid"; exit 0 ;;
   "compose logs --no-color --tail 20 "*) messages "$6" ;;
@@ -217,6 +234,7 @@ case "$*" in
   "tag "*) image "$2" || { echo "No such image: $2" >&2; exit 1; }; point "$3" "$id" ;;
   "run "*) shift; probe_site website "$@" ;;
   "rm -f webswr-check-"*) rm -f "$W/checks/$3" ;;
+  "create "*|"cp "*|"rm from-"*) from_image "$@" ;;
   "exec "*) shift; probe_tunnel cloudflare_tunnel "$@" ;;
   "pull --quiet $base") : > "$W/base"; echo "$base" ;;
   "image inspect "*) base_built "$3" ;;
@@ -253,6 +271,8 @@ exec "$@"
 SH
 cat > "$T/bin/cp" <<'SH'
 #!/bin/sh
+# With "$W/disk-full": the second of the downloaded files can't be written to the webroot.
+case "$1" in */out/js/cape-data.js) [ ! -e "$W/disk-full" ] || { echo "cp: No space left on device" >&2; exit 1; } ;; esac
 # With "$W/fetch-swap": right after the first of the downloaded files is copied, another
 # one is swapped, as something the download left running might do.
 /bin/cp "$@" || exit
@@ -262,7 +282,8 @@ for f in "$@"; do
 done
 SH
 for c in chown pkill; do printf '#!/bin/sh\necho "%s $*" >> "$W/calls"\n' "$c" > "$T/bin/$c"; done
-printf '#!/bin/sh\nexit 1\n' > "$T/bin/pgrep"   # nothing runs under the download's ID
+echo '[ ! -e "$W/chown-fails" ] || case "$*" in *webswr-fetch*) echo "chown: Invalid argument" >&2; exit 1 ;; esac' >> "$T/bin/chown"
+printf '#!/bin/sh\n[ -e "$W/id-in-use" ]\n' > "$T/bin/pgrep"   # does anything run under the download's ID?
 chmod +x "$T"/bin/*
 
 # ---- one signed checkout of this repo, with stand-ins for the data fetchers ----
@@ -281,12 +302,14 @@ done
 cat >> "$T/up/tools/fetch_data.py" <<'PY'
 if __name__ == "__main__":
     js, asked = os.path.join(ROOT, "js"), lambda what: os.path.exists(os.environ["W"] + "/fetch-" + what)
+    if asked("offline"):
+        sys.exit("FATAL: could not fetch https://example.invalid after 3 attempts")
     with open(os.path.join(HERE, "real", "market-data.js"), encoding="utf-8") as fh:
-        text = fh.read()
+        text = "// downloaded\n" + fh.read()
     if asked("false"):   # a download that was taken over: 5 points more on most stock years, in both files
         doc = json.loads(text[text.index("= {") + 2:-2])
         doc["stocks"] = [v if y < 1929 or y in (1931, 2008) else v + 0.05 for y, v in zip(doc["years"], doc["stocks"])]
-        text = "self.SWR_DATA = " + json.dumps(doc) + ";\n"
+        text = "// downloaded\nself.SWR_DATA = " + json.dumps(doc) + ";\n"
         with open(os.path.join(ROOT, "data", "market-data.json"), "w") as fh:
             json.dump(doc, fh)
     if asked("linked"):  # its folder leads somewhere else
@@ -298,8 +321,12 @@ if __name__ == "__main__":
 PY
 cat >> "$T/up/tools/fetch_cape.py" <<'PY'
 if __name__ == "__main__":
-    import shutil
-    shutil.copy(os.path.join(HERE, "real", "cape-data.js"), os.path.join(ROOT, "js"))
+    if os.path.exists(os.environ["W"] + "/cape-offline"):
+        sys.exit("FATAL: could not fetch https://example.invalid after 3 attempts")
+    with open(os.path.join(HERE, "real", "cape-data.js"), encoding="utf-8") as fh:
+        text = fh.read()
+    with open(os.path.join(ROOT, "js", "cape-data.js"), "w", encoding="utf-8") as fh:
+        fh.write("// downloaded\n" + text)
 PY
 # (The real one is run by set_apart_test.py, where the computer lets it.)
 cat > "$T/up/tools/set_apart.py" <<'PY'
@@ -308,6 +335,7 @@ if os.path.exists(os.environ["W"] + "/no-space"):
     sys.exit("FATAL: %s could not be set apart: a stand-in's reason" % sys.argv[2])
 os.execvp(sys.argv[2], sys.argv[2:])
 PY
+for f in market-data cape-data; do { echo "// the repository's"; cat "$ROOT/js/$f.js"; } > "$T/up/js/$f.js"; done
 touch "$T/up/js/a.js" "$T/up/css/a.css" "$T/up/data/a" "$T/up/tests/a"
 ssh-keygen -q -t ed25519 -N '' -C t -f "$T/key"
 git init -q "$T/up" && git -C "$T/up" symbolic-ref HEAD refs/heads/main && git -C "$T/up" add -A &&
@@ -335,7 +363,7 @@ for f in "$T"/bin/*; do
 done
 
 echo "  -- install.sh"
-world() { mkdir -p "$1/names" "$1/images" "$1/parts" "$1/crashed" "$1/filters" "$1/checks"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
+world() { mkdir -p "$1/names" "$1/content" "$1/images" "$1/parts" "$1/crashed" "$1/filters" "$1/checks"; echo 0 > "$1/clock"; : > "$1/calls"; : > "$1/odd"; }
 world "$T/install"
 install_in() { W="$T/install" HOME="$1" PATH="$T/bin:$PATH" bash "$1/webswr/Trimor/deploy/install.sh" --yes > "$T/install/out" 2>&1; }
 if install_in "$H"; then
@@ -408,17 +436,20 @@ fi
 
 # ---- scenarios ------------------------------------------------------------------
 # scenario NUMBER ENGINE "LABEL" SITE-NEW SITE-OLD TUNNEL-NEW TUNNEL-OLD \
-#   END SITE-RUNS TUNNEL-RUNS [TEXT IN THE LOG [SITE-FILTER [TUNNEL-FILTER]]]
+#   END[:DATA] SITE-RUNS TUNNEL-RUNS [TEXT IN THE LOG [SITE-FILTER [TUNNEL-FILTER]]]
 # "-" as an old image: there is none yet. END: ok, warning, aborted or nothing (the log
-# has no last line, because the script was ended from outside).
+# has no last line, because the script was ended from outside), or for a run without new
+# data no-data or no-data-warning. DATA: where the data of the new image comes from, if
+# not from the download: `site` (the one before it) or `repository`.
 # A filter is "WORD>RESULT": there is a new one whose first line is WORD (see filters/
 # above; "fine" breaks nothing), and in the end the container runs with the `new` one,
 # with the `old` one, or with the old one while the new one is still `waiting`; or it
 # runs with the new one `on-trial`, because it couldn't be checked. Empty: no new one.
 scenario() {
-  local n="$1" engine="$2" label="$3" end="$8" site="$9" tunnel="${10}" text="${11:-}" sf="${12:-}" tf="${13:-}"
+  local n="$1" engine="$2" label="$3" end="${8%:*}" data=download site="$9" tunnel="${10}" text="${11:-}" sf="${12:-}" tf="${13:-}"
   local W="$T/w$n-$engine" HOME="$T/h$n-$engine" p1 p2 n1 n2 script log rc last got want problem=""
-  local kind part spec used next
+  local kind part spec used next f last_line
+  case "$8" in *:*) data=${8#*:} ;; esac
   export W HOME
   world "$W"
   cp -Rp "$H" "$HOME"
@@ -430,7 +461,10 @@ scenario() {
     p1=website p2=cloudflare_tunnel script="$HOME/webswr/Trimor/update.sh"
     n1=webswr-website:latest n2=cloudflare_cloudflared:latest
   fi
-  if [ "$5" != - ]; then echo "$5" > "$W/images/site-old"; echo site-old > "$W/names/$n1"; echo "c0-site-old site-old 0" > "$W/parts/$p1"; fi
+  if [ "$5" != - ]; then echo "$5" > "$W/images/site-old"; echo site-old > "$W/names/$n1"; echo "c0-site-old site-old 0" > "$W/parts/$p1"
+    mkdir "$W/content/site-old"
+    for f in market-data cape-data; do { echo "// the site's"; cat "$ROOT/js/$f.js"; } > "$W/content/site-old/$f.js"; done
+  fi
   if [ "$7" != - ]; then echo "$7" > "$W/images/tunnel-old"; echo tunnel-old > "$W/names/$n2"; echo "c0-tunnel-old tunnel-old 0" > "$W/parts/$p2"; fi
   filter_in_use() { if [ "$engine" = podman ]; then echo "$HOME/.config/webswr/seccomp-$1.json"; else echo "$HOME/webswr/deploy/seccomp/$1.json"; fi; }
   [ "$engine" = podman ] || { mkdir -p "$HOME/webswr/deploy"; cp -R "$HOME/webswr/Trimor/deploy/seccomp" "$HOME/webswr/deploy/"; }
@@ -448,8 +482,19 @@ scenario() {
   if [ "$engine$sf$tf" != podman ] && [ "$engine" = podman ]; then
     PATH="$T/bin:$PATH" bash "$HOME/webswr/Trimor/deploy/install.sh" --yes > "$W/install-out" 2>&1 || problem="$problem; install.sh failed"
   fi
+  case "$label" in *"build fails"*) : > "$W/build-fails" ;; esac
   case "$label" in
-    *"build fails"*) : > "$W/build-fails" ;;
+    *"its site's data is false"*) sed 's/"stocks": *\[[^,]*,/"stocks":[0.5,/' "$ROOT/js/market-data.js" > "$W/content/site-old/market-data.js" ;;
+    *"its site's data is a program"*) echo 'alert(1)' > "$W/content/site-old/cape-data.js" ;;
+    *"its site's data is older"*) sed 's/"generated": "20../"generated": "2001/' "$ROOT/js/cape-data.js" > "$W/content/site-old/cape-data.js" ;;
+    *"its site's data is missing"*) rm "$W/content/site-old/cape-data.js" ;;
+  esac
+  case "$label" in
+    *"CAPE fetch is offline"*) : > "$W/cape-offline" ;;
+    *"fetch is offline"*) : > "$W/fetch-offline" ;;
+    *"fetch finds its ID in use"*) : > "$W/id-in-use" ;;
+    *"fetch's folder can't be handed over"*) : > "$W/chown-fails" ;;
+    *"fetch can't be copied in full"*) : > "$W/disk-full" ;;
     *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
     *"fetch brings a program"*) : > "$W/fetch-code" ;;
     *"fetch brings false figures"*) : > "$W/fetch-false" ;;
@@ -474,15 +519,32 @@ scenario() {
       PATH="$T/bin:$PATH" exec /bin/bash "$script" ) > "$W/out" 2>&1; rc=$?; } 2> /dev/null
   log="$HOME/webswr/update.log"
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do   # the log is written by a separate `tee`
-    last=$(tail -1 "$log" 2>/dev/null); case "$last" in "=== OK"*|"=== ABORTED"*) break ;; esac; sleep 0.1
+    last=$(tail -1 "$log" 2>/dev/null); case "$last" in "=== OK"*|"=== ABORTED"*|"=== DATA"*) break ;; esac; sleep 0.1
   done
   case "$last" in
-    "=== OK "*"with a WARNING"*) got=warning ;; "=== OK "*) got=ok ;; "=== ABORTED"*) got=aborted ;; *) got=nothing ;;
+    "=== OK "*"with a WARNING"*) got=warning ;; "=== OK "*) got=ok ;; "=== ABORTED"*) got=aborted ;;
+    "=== DATA NOT UPDATED (exit 3) "*"with a WARNING"*) got=no-data-warning ;; "=== DATA NOT UPDATED (exit 3) "*) got=no-data ;;
+    *) got=nothing ;;
   esac
+  case "$last" in *", and the data was not updated ==="|"=== DATA"*) last_line=1 ;; *) last_line= ;; esac
   runs() { me=$engine; [ -f "$W/parts/$1" ] && { read -r _ id _ < "$W/parts/$1"; echo "$id"; } || echo none; }
 
   [ "$got" = "$end" ] || problem="$problem; the log ends with $got ($last), not $end"
-  if [ "$end" = aborted ] || [ "$end" = nothing ]; then [ "$rc" -ne 0 ] || problem="$problem; exit code 0"; else [ "$rc" -eq 0 ] || problem="$problem; exit code $rc"; fi
+  case "$end$rc" in
+    aborted[03]|nothing[03]|ok[1-9]*|warning[1-9]*|no-data[0124-9]*|no-data3?*|no-data-warning[0124-9]*|no-data-warning3?*) problem="$problem; exit code $rc" ;;
+  esac
+  # What was built, whether it stayed or not, holds data of one kind, and nothing else.
+  # (Each file is the real one with a line before it: a refused one is not.)
+  for f in market-data cape-data; do
+    [ -d "$W/content/site-new" ] || break
+    got=$(head -1 "$W/content/site-new/$f.js"); got=${got#// }; got=${got#the }; got=${got%"'s"}; got=${got/downloaded/download}
+    [ "$got" = "$data" ] && tail -n +2 "$W/content/site-new/$f.js" | cmp -s - "$ROOT/js/$f.js" ||
+      problem="$problem; $f.js in the new image is not the $data's but: $(head -c 60 "$W/content/site-new/$f.js" | head -1)"
+  done
+  case "$label$end" in
+    *"build fails"*|*nothing) ;;
+    *) [ -d "$W/content/site-new" ] || problem="$problem; no new image was built" ;;
+  esac
   [ "$(runs "$p1")" = "$site" ] || problem="$problem; the site runs $(runs "$p1"), not $site"
   [ "$(runs "$p2")" = "$tunnel" ] || problem="$problem; the tunnel runs $(runs "$p2"), not $tunnel"
   # A name must never be left on an image that was turned down, or lost. Under podman a
@@ -506,7 +568,7 @@ scenario() {
     # Always what runs in the end -- unless nothing has ever worked, or the run
     # stopped before it got that far.
     case "$label" in
-      "the site fails on the very first run"*|*"data fetch"*) site="" tunnel="" ;;
+      "the site fails on the very first run"*) site="" tunnel="" ;;
       "the tunnel fails on the very first run") tunnel="" ;;
     esac
     for got in "webswr-website $site" "webswr-cloudflared $tunnel"; do
@@ -534,7 +596,7 @@ scenario() {
   [ -z "$text" ] || grep -q -- "$text" "$log" || problem="$problem; the log doesn't say \"$text\""
   # The log may only call working what was seen to work.
   case "$end" in
-    ok) want=2 ;; warning) want=1 ;;
+    ok|no-data) want=2 ;; warning|no-data-warning) want=1 ;;
     *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"data fetch"*|"the tunnel's older"*|*"is cut off"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
   esac
   got=$(grep -c "^[a-z_.-]*: running and working$" "$log")
@@ -544,8 +606,23 @@ scenario() {
   # Whatever a container prints: it can't pass for a line of the job's own, act on the
   # terminal that shows the log, or fill it.
   [ "$(grep -c '^=== ' "$log")" -eq "$([ "$end" = nothing ] && echo 1 || echo 2)" ] || problem="$problem; more lines than the first and the last look like those"
-  # What the check of the data has to say stands beside the OK line.
-  case "$end" in ok|warning) tail -5 "$log" | grep -q '^data: 1871-[0-9]*, checked again' || problem="$problem; the end of the log doesn't say that the data was checked" ;; esac
+  # What the check of the data has to say stands beside the closing line.
+  case "$end:$data" in
+    ok:*|warning:*) want='^data: 1871-[0-9]*, checked again after the download$' ;;
+    no-data*:site) want='^data: 1871-[0-9]*, downloaded on [-0-9]* ([0-9]* days ago), which the site had already$' ;;
+    no-data*) want='^data: 1871-[0-9]*, downloaded on [-0-9]* ([0-9]* days ago), from the repository$' ;;
+    *) want= ;;
+  esac
+  [ -z "$want" ] || tail -5 "$log" | grep -q "$want" || problem="$problem; the end of the log doesn't say which data was checked"
+  # A run without new data says so three times: when it happens, at the end, and in the last line.
+  got=$(tail -5 "$log" | grep -c '^!! THE DATA WAS NOT UPDATED: '); want=$(grep -c '^!! no new data in this run: ' "$log")
+  case "$data$end" in
+    downloadaborted) [ "$want$last_line" = 0 ] || problem="$problem; it says that there is no new data" ;;
+    *aborted) [ "$want$last_line" = 11 ] || problem="$problem; the last line doesn't say that there is no new data" ;;
+    *no-data*) [ "$want$got" = 11 ] || problem="$problem; it isn't said clearly that there is no new data" ;;
+    *) [ "$want$got" = 00 ] || problem="$problem; it says that there is no new data" ;;
+  esac
+  ! grep -q "^pkill .*-U 60000" "$W/calls" || case "$label" in *"ID in use"*) problem="$problem; somebody else's programs were ended" ;; esac
   ! LC_ALL=C grep -q '[^[:print:][:blank:]]' "$log" || problem="$problem; control characters in the log"
   [ "$(wc -c < "$log")" -lt 20000 ] || problem="$problem; the log is $(wc -c < "$log") bytes long"
   [ -z "$(ls "$W/checks")" ] || problem="$problem; a container that checks the site is left behind"
@@ -562,7 +639,7 @@ run_all() {
     [ -n "$label" ] || continue
     n=$((n + 1))
     for engine in podman docker; do
-      case "$label$engine" in *"after a build by hand"*docker|*"is cut off"*docker|*"be set apart"*docker|*"read the keys"*docker) continue ;; esac
+      case "$label$engine" in *"after a build by hand"*docker|*"is cut off"*docker|*"can't be set apart"*docker|*"read the keys"*docker|*"ID in use"*docker) continue ;; esac
       ( scenario "$n" "$engine" "$label" "$sn" "$so" "$tn" "$to" "$end" "$site" "$tunnel" "$text" "$sf" "$tf" \
           > "$T/result-$engine-$(printf %02d "$n")" 2>&1 ) &
       running=$((running + 1))
@@ -598,14 +675,30 @@ the site can't be checked|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: we
 the tunnel can't be checked|ok|ok|blind|ok|warning|site-new|tunnel-new|WARNING: .*cloudflare.*could not be checked
 the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
 the run is cut off while the new site is being checked|ok|ok|ok|ok|nothing|site-new|tunnel-old|
-the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
-the data fetch brings a program along|ok|ok|ok|ok|aborted|site-old|tunnel-old|holds something other than data
-the data fetch brings false figures along|ok|ok|ok|ok|aborted|site-old|tunnel-old|market-data.js holds other figures than it should
-the data fetch leaves a linked folder|ok|ok|ok|ok|aborted|site-old|tunnel-old|market-data.js is missing or not a regular file
-the data fetch swaps a file while they are copied back|ok|ok|ok|ok|aborted|site-old|tunnel-old|cape-data.js holds something other than data
-the data fetch gets no process space of its own|ok|ok|ok|ok|aborted|site-old|tunnel-old|setpriv could not be set apart
-the data fetch can't be set apart|ok|ok|ok|ok|aborted|site-old|tunnel-old|could not be given a user ID and process space of its own
-the data fetch could read the keys|ok|ok|ok|ok|aborted|site-old|tunnel-old|refusing to run it
+the data fetch is offline|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|DATA WAS NOT UPDATED: the market data could not be downloaded
+the CAPE fetch is offline|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|DATA WAS NOT UPDATED: the CAPE data could not be downloaded
+the data fetch leaves nothing behind|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|is missing or not a regular file
+the data fetch brings a program along|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|holds something other than data
+the data fetch brings false figures along|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|market-data.js holds other figures than it should
+the data fetch leaves a linked folder|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|market-data.js is missing or not a regular file
+the data fetch swaps a file while they are copied back|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|cape-data.js holds something other than data
+the data fetch can't be copied in full|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|No space left
+the data fetch's folder can't be handed over|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|DATA WAS NOT UPDATED: the download could not be set apart
+the data fetch gets no process space of its own|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|setpriv could not be set apart
+the data fetch finds its ID in use|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|the data download needs one to itself
+the data fetch can't be set apart|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|could not be given a user ID and process space of its own
+the data fetch could read the keys|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|refusing to run it
+the data fetch is offline on the very first run|ok|-|ok|-|no-data:repository|site-new|tunnel-new|using the data in the repository
+the data fetch is offline, and its site's data is false|ok|ok|ok|ok|no-data:repository|site-new|tunnel-new|can't be used: js/market-data.js holds other figures
+the data fetch is offline, and its site's data is a program|ok|ok|ok|ok|no-data:repository|site-new|tunnel-new|can't be used: js/cape-data.js holds something other than data
+the data fetch is offline, and its site's data is older|ok|ok|ok|ok|no-data:repository|site-new|tunnel-new|and the repository has it from
+the data fetch can't be copied in full, and its site's data is false|ok|ok|ok|ok|no-data:repository|site-new|tunnel-new|No space left
+the data fetch is offline, and its site's data is missing|ok|ok|ok|ok|no-data:repository|site-new|tunnel-new|using the data in the repository
+the data fetch is offline, and the site can't be checked|blind|ok|ok|ok|no-data-warning:site|site-new|tunnel-new|WARNING: web.*could not be checked
+the data fetch is offline, and the site doesn't answer|mute|ok|ok|ok|aborted:site|site-old|tunnel-old|running again on the last image that worked
+the data fetch is offline, and the tunnel doesn't start|ok|ok|nostart|ok|aborted:site|site-new|tunnel-old|the site itself is up to date
+the data fetch is offline, and the build fails|ok|ok|ok|ok|aborted:site|site-old|tunnel-old|
+the data fetch brings a program along, and new filters come|ok|ok|ok|ok|no-data:site|site-new|tunnel-new|holds something other than data|fine>new|fine>new
 both new filters work|ok|ok|ok|ok|ok|site-new|tunnel-new|running and working|fine>new|fine>new
 the site doesn't start with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|web.* is running again on the last image and filter that worked|nostart>old|fine>waiting
 the site doesn't answer with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: no answer|mute>old

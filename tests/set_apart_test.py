@@ -111,7 +111,7 @@ time.sleep(0.2)
     with open(os.path.join(os.path.dirname(TOOL), os.pardir, "update.sh"), encoding="utf-8") as fh:
         text = fh.read()
     lines = [re.search(r"^%s.*?%s\n" % edges, text, re.M | re.S) for edges in
-             ((r"apart\(\) \{", r"^\}"), (r"end_apart\(\) \{", r"\}"), (r"trap 'end_apart", r"EXIT"))]
+             ((r"apart\(\) \{", r"^\}"), (r"end_apart\(\) \{", r"\}"), (r"clear_download\(\) \{", r"^\}"), (r"trap clear_download", r"EXIT[^\n]*"))]
     check(all(lines), "update.sh's own lines for it are found")
     script = """
 set -eEu; export SECRET=1; CHECKOUT=$1 FETCH_UID=%s FETCHDIR=$2; echo $$ > "$2.pid"
@@ -149,6 +149,35 @@ apart python3 -I -c 'if True:
             check(both == 2 and p.returncode != 0 and sizes() == left and (left is None or how == "KILL"),
                   "if update.sh is ended by SIG%s, so is its download%s" % (how, "" if how == "KILL" else ", and its folder is gone"), (both, p.returncode, left, sizes()))
             subprocess.run([*root, "rm", "-rf", work])
+
+    # A download that never ends, with a limit of 2 seconds instead of 8 minutes.
+    with open(TOOL, encoding="utf-8") as fh:
+        text = fh.read()
+    with open(os.path.join(os.path.dirname(TOOL), os.pardir, "deploy", "systemd", "webswr-update.service"), encoding="utf-8") as fh:
+        whole = int(re.search(r"^TimeoutStartSec=(\d+)$", fh.read(), re.M).group(1))
+    limit = re.search(r"^SECONDS = (\d+) \* 60$", text, re.M)
+    check(limit and 2 * 60 * int(limit.group(1)) < whole - 600, "two downloads that never end leave 10 minutes of the job's time for the rest")
+    with tempfile.TemporaryDirectory() as d:
+        os.chmod(d, 0o777)
+        quick, still = os.path.join(d, "quick.py"), os.path.join(d, "still")
+        with open(quick, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(limit.group(0), "SECONDS = 2"))
+        began = time.time()
+        r = subprocess.run([*root, sys.executable, "-I", quick, ID, *SETPRIV, sys.executable, "-I", "-c", """
+import os, signal, sys, time
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM):
+    signal.signal(s, signal.SIG_IGN)
+if os.fork() == 0:
+    os.setsid()
+while True:
+    open(sys.argv[1], "a").write(".")
+    time.sleep(0.05)
+""", still], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        took, size = time.time() - began, os.path.getsize(still)
+        time.sleep(0.5)
+        check(r.returncode == 124 and "took longer than 2 seconds" in r.stderr and took < 10 and size == os.path.getsize(still) > 0,
+              "a download that never ends is ended, with all it started", (r, took, size))
+        subprocess.run([*root, "rm", "-f", still])
 
     r = run(ID, *SETPRIV, "sh", "-c", "kill -TERM 1; echo going on; exec /no/such/command", root=root)
     check(r.returncode == 127 and r.stdout == "going on\n", "a command that fails is a failure", r)

@@ -18,6 +18,9 @@ Environment=WEBSWR_BASE=%h/webswr
 ExecStart=%h/.local/bin/webswr-update.sh
 # Data fetches plus an image build; generous but not unbounded.
 TimeoutStartSec=1800
+# If a download uses up the memory, the kernel ends that one program. By default systemd
+# would then end the whole job, and nginx and the tunnel would not be updated.
+OOMPolicy=continue
 
 # DO NOT add NoNewPrivileges=yes or ProtectSystem=strict here. It looks like
 # obvious hardening for a unit that runs a script, but rootless podman builds

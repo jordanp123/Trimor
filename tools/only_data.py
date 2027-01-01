@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""only_data.py DIR -- refuse the fetchers' output unless it is data, and the data expected.
+"""only_data.py DIR [site|repository] -- refuse the data files in DIR unless they hold data,
+and the data expected.
+
+DIR is what the nightly download left. On a night without a good download it is what the
+site has now (`site`), or the checkout itself (`repository`).
 
 The download checks its own figures, but a download that was taken over can skip that. So
 the files it leaves are checked here, by the checkout's signed copy of the rules, after
@@ -11,6 +15,8 @@ the download has ended. Nothing in them is trusted:
   and every figure already published must come out the same (fetch_data.py and
   fetch_cape.py say what "the same" is). The data in the checkout is what they are
   compared with.
+- Their date can't lie in the future, or the page could never tell that its data is old.
+- What the site has now must be no older than the data in the checkout.
 
 What can't be known here: whether a figure is right that was never published before.
 Those (the newest year, today's CAPE, the last few years' CAPE) only have to lie inside
@@ -21,10 +27,12 @@ Prints one line that sums up the check, and one for each figure that was let thr
 although it changed.
 """
 import contextlib
+import datetime
 import io
 import json
 import math
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -107,6 +115,19 @@ def check_shape(doc, lists, others=()):
         need(all(v is None or is_number(v, -1000, 1000) for v in doc[k]), "%s holds something other than figures" % k)
 
 
+def made_on(doc):
+    """The date in a data file, by which the page tells how old its data is."""
+    text = doc["meta"].get("generated")
+    need(isinstance(text, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text), "it has no date")
+    day = datetime.date.fromisoformat(text)
+    need(day <= today() + datetime.timedelta(days=1), "its date, %s, lies in the future" % text)  # (a day for time zones)
+    return day
+
+
+def today():
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
 def check_market(doc):
     """What the download checks in its own figures, once more. Returns what was let through."""
     check_shape(doc, ["inflation", *fetch_data.COLS])
@@ -142,31 +163,44 @@ def published(name):
     return path
 
 
-def main(folder):
-    found = {}
-    for file, *how in ((MARKET, "SWR_DATA"), (CAPE, "SWR_CAPE", TAIL), (PLAIN,)):
+def main(folder, source="download"):
+    found, parts = {}, [(MARKET, "SWR_DATA"), (CAPE, "SWR_CAPE", TAIL), (PLAIN,)]
+    fatal = "FATAL: "
+    if source == "site":    # its image holds only the two .js files, and the run can do without
+        parts.pop()
+        fatal = "the data that the site has now can't be used: "
+    for file, *how in parts:
         try:
             found[file] = read(os.path.join(folder, file), *how)
         except (ValueError, OSError, RecursionError) as e:
-            sys.exit("FATAL: %s holds something other than data: %s" % (file, e))
+            sys.exit("%s%s holds something other than data: %s" % (fatal, file, e))
     said = io.StringIO()
     file = MARKET
     try:
         # What these print was printed before, by the download. It matters if they refuse.
         with contextlib.redirect_stdout(said):
             moved = check_market(found[MARKET])
-            file = PLAIN
-            need(found[PLAIN] == found[MARKET], "it is not the same data as in %s" % MARKET)
+            if PLAIN in found:
+                file = PLAIN
+                need(found[PLAIN] == found[MARKET], "it is not the same data as in %s" % MARKET)
             file = CAPE
             check_cape(found[CAPE], found[MARKET]["years"])
+            for file in (CAPE, MARKET):
+                made = made_on(found[file])
+                if source == "site":
+                    with open(published(os.path.basename(file)[:-3] + ".json"), encoding="utf-8") as fh:
+                        newer = made_on(json.load(fh))
+                    need(made >= newer, "it is from %s, and the repository has it from %s" % (made, newer))
     except (ValueError, SystemExit, RecursionError) as e:
         print("".join(line + "\n" for line in said.getvalue().splitlines() if "[FAIL]" in line), end="", file=sys.stderr)
-        sys.exit("FATAL: %s holds other figures than it should: %s" % (file, e))
+        sys.exit("%s%s holds other figures than it should: %s" % (fatal, file, str(e).replace("FATAL: ", "")))
     years = found[MARKET]["years"]
-    print("data: %d-%d, checked again after the download" % (years[0], years[-1]))
+    print("data: %d-%d, %s" % (years[0], years[-1], "checked again after the download" if source == "download" else
+                               "downloaded on %s (%d days ago), %s" % (made, (today() - made).days, {
+                                   "site": "which the site had already", "repository": "from the repository"}[source])))
     for line in moved:
         print("data: revised by its source, and let through: %s" % line)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

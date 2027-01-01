@@ -135,11 +135,12 @@ scripts warn when the nginx image they build on has stopped being updated, and a
 third that their log starts a new file each week without losing a line. Two more
 cover the containers themselves: one works out what the system-call filters
 would answer, for calls that must be refused and for calls the programs need;
-the other runs both update scripts from start to finish through more than 30
+the other runs both update scripts from start to finish through more than 50
 situations, such as a new image that crashes, one that tries to forge the log,
-or a new filter that gets in a program's way. No test needs Podman or Docker, so
-they can't show how the real ones behave: `deploy/seccomp/try.sh` does that for
-the filters, on the server. (One uses Podman where it is installed: whether the
+a new filter that gets in a program's way, or a download that is refused (none of
+which may reach the site). No test needs Podman or Docker, so they can't show how
+the real ones behave: `deploy/seccomp/try.sh` does that for the filters, on the
+server. (One uses Podman where it is installed: whether the
 nightly download really is cut off, and ends when the script does, can't be tried
 without extra user IDs.)
 
@@ -222,8 +223,8 @@ stride; a few things with a date on them still need a person:
   and refreshes the rest as usual. It still refuses a year that is in progress, and a
   dataset that has lost years. But his January update often revises earlier years as
   well (four of the seven past updates that could be compared did). Then the nightly
-  run stops instead and lists what changed: review it, then regenerate with
-  `--accept-history-change` as described above.
+  run keeps the data it has, lists what changed and ends in `DATA NOT UPDATED`: review
+  it, then regenerate with `--accept-history-change` as described above.
   The Help text's year range and cycle counts are filled in from the data. If
   the newest year has not arrived by March, the site says so in its data notice.
   (`tools/test_pipeline.py` runs these rules against the dates that matter.)
@@ -243,14 +244,15 @@ stride; a few things with a date on them still need a person:
   changes now and then. Make them again from the current one
   ([how](deploy/README.md#once-a-year-make-them-again)).
 
-The pipeline is deliberately strict: if a source changes its format, or a value
-falls outside its sanity range, the run stops and the site keeps serving its
-last good build. The page announces that itself: once its data is more than
-three days old (the job runs nightly, so at least three runs in a row have
-failed), it shows a notice beside the results that its automatic update has
-probably stopped. The page can't ask the server anything, so the notice comes
-from the data's own generation date, the same one the "Updated" stamp shows.
-When it appears, the reason is in `update.log` (Docker Compose) or
+The pipeline is deliberately strict: if a source changes its format, or a value falls
+outside its sanity range, nothing of that download is used and the site keeps its last
+good data. Everything else is updated as usual, so a problem with the data never puts
+off a security update for nginx or the tunnel. The page announces old data itself:
+once its data is more than three days old (the job runs nightly, so at least three
+runs in a row have brought none), it shows a notice beside the results that its
+automatic update has probably stopped. The page can't ask the server anything, so the
+notice comes from the data's own generation date, the same one the "Updated" stamp
+shows. When it appears, the reason is in `update.log` (Docker Compose) or
 `journalctl --user -u webswr-update` (Podman).
 
 ## Project layout

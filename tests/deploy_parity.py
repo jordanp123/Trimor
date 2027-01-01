@@ -264,6 +264,8 @@ for label, needle in (
     ("logs ABORTED with the exit code", r"ABORTED \(exit"),
     ("records the deployed commit", r"deployed commit:"),
     ("logs an OK banner", r"=== OK "),
+    ("has another closing line, and an exit code, for a run without new data", r'echo "=== DATA NOT UPDATED \(exit 3\) [^\n]*\n  exit 3\n'),
+    ("says so in the ABORTED line too", r"ABORTED \(exit [^\n]*\$\{NO_DATA:\+, and the data was not updated\}"),
     ("refuses a hostile SUBPATH", r"SUBPATH must be a plain path segment"),
     ("fetches into a throwaway staging dir", r"mktemp -d"),
     ("refuses symlinked fetch output", r"is missing or not a regular file"),
@@ -277,9 +279,26 @@ for label, needle in (
 
 # However a run ends, its download ends with it. Podman's has an ID that nobody else
 # uses; docker's may not, so there the kernel is asked to do it (set_apart_test.py tries it).
-check('\nend_apart() { podman unshare pkill -KILL -U "$APART_ID" ||' in p_sh and "\ntrap 'end_apart || true; " in p_sh
-      and '\n  setpriv --pdeathsig=KILL python3 -I "$CHECKOUT/tools/set_apart.py" ' in d_sh and "\ntrap 'end_apart; rm -rf " in d_sh,
+check('\nend_apart() { podman unshare pkill -KILL -U "$APART_ID" ||' in p_sh and "\ntrap 'clear_download; names_back' EXIT" in p_sh
+      and '\n  setpriv --pdeathsig=KILL python3 -I "$CHECKOUT/tools/set_apart.py" ' in d_sh and "\ntrap clear_download EXIT" in d_sh,
       "neither script leaves a download running behind")
+
+
+def body(sh, name):
+    """The lines of a function, without comments; one command to a line."""
+    m = re.search(r"^%s\(\) \{\n(.*?)^\}\n" % name, sh, re.M | re.S)
+    return [x for x in (line.strip() for line in (m.group(1) if m else "").splitlines()) if x and x[0] != "#"]
+
+
+# Whatever goes wrong with the data, the run goes on. So the download is a function called
+# from `||`, where bash ignores set -e: a command that isn't checked there could fail
+# unnoticed, and the download might run without being set apart, or be published unchecked.
+UNCHECKED = r"local .*|WHY=\"[^\"$]*\"|echo .*|return 1|fi|done|for f in .*; do|if .*; then|take_data"
+for label, sh in (("docker", d_sh), ("podman", p_sh)):
+    steps = body(sh, "get_data") + body(sh, "take_data")
+    loose = [s for s in steps if not re.fullmatch(UNCHECKED + r"|.*&&|.*\|\| return 1(; (done|fi))?", s)]
+    check(len(steps) > 20 and not loose and body(sh, "get_data")[-1] == "take_data",
+          "%s: every step of the download is checked%s" % (label, " (not: %s)" % loose if loose else ""))
 
 # Ordering invariants -- the failsafes that make a broken deploy survivable. Every
 # step is matched at the start of a line and must be there exactly once, so
@@ -291,27 +310,31 @@ check('\nend_apart() { podman unshare pkill -KILL -U "$APART_ID" ||' in p_sh and
 #   - the filters in use are set aside before the new ones overwrite them (docker), or
 #     each new one goes in just before its container is checked (podman);
 #   - podman notes its last-good images before the pull and build take their names;
+#   - a run without new data takes the site's from its last-good image, before the build;
 #   - the site has to work before the tunnel is touched;
 #   - the base image's age is read after the build has fetched it and before the
 #     prune can delete it (tests/base_image_age_test.sh runs that check);
 #   - nothing is pruned until both containers have proved themselves;
-#   - what the check of the data had to say and the age are reported beside the OK line,
-#     where they can't scroll away.
-COPY_BACK = ["  if [ ! -h \"$FETCHDIR/run/${f%/*}\" ] && [ -f \"$FETCHDIR/run/$f\" ]; then cp -P \"$FETCHDIR/run/$f\" \"$FETCHDIR/out/$f\"; fi\n",
-             "DATA_REPORT=\"$(python3 -I \"$CHECKOUT/tools/only_data.py\" \"$FETCHDIR/out\")\"\n", "  cp \"$FETCHDIR/out/$f\" \"$BASE/$f\"\n"]
+#   - what the check of the data had to say and the age are reported beside the closing
+#     line, where they can't scroll away.
+COPY_BACK = ["    if [ ! -h \"$FETCHDIR/run/${f%/*}\" ] && [ -f \"$FETCHDIR/run/$f\" ]; then cp -P \"$FETCHDIR/run/$f\" \"$out/$f\" || return 1; fi\n",
+             "  DATA_REPORT=\"$(python3 -I \"$CHECKOUT/tools/only_data.py\" \"$out\")\" || return 1\n",
+             "  for f in $DATA_FILES; do cp \"$out/$f\" \"$BASE/$f\" || return 1; done\n",
+             "get_data || NO_DATA=\"$WHY\"\ncd \"$BASE\"\nclear_download\n"]
 REPORTS = ["echo \"$DATA_REPORT\"\n", "echo \"$BASE_REPORT\"\n"]
 ORDER = {
     "docker": (d_sh, [
         "for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do\n", "cp -r \"$CHECKOUT_DIR\"/* \"$BASE/\"\n",
-        "chown -R \"$FETCH_UID:$FETCH_UID\" \"$FETCHDIR/run\"\n",
-        "apart python3 fetch_data.py", "apart python3 fetch_cape.py", *COPY_BACK,
-        "SITE_GOOD=", "docker compose pull\n", "docker compose build --pull\n",
+        "    chown -R \"$FETCH_UID:$FETCH_UID\" \"$FETCHDIR/run\" &&\n",
+        "  apart python3 fetch_data.py", "  apart python3 fetch_cape.py", *COPY_BACK,
+        "SITE_GOOD=", "if [ -n \"$NO_DATA\" ]; then last_good_data docker \"$SITE_GOOD\"; fi\n", "docker compose pull\n", "docker compose build --pull\n",
         "put_live docker website ", "put_live docker cloudflare_tunnel ",
         "BASE_REPORT=\"$(base_image_report docker ", "docker system prune -f -a\n", *REPORTS]),
     "podman": (p_sh, [
-        "if [ \"$(apart id -u || true)\" != \"$APART_ID\" ]", "for f in \"$SIGNERS\" ",
-        "apart python3 fetch_data.py", "apart python3 fetch_cape.py", *COPY_BACK,
+        "  if [ \"$(apart id -u || true)\" != \"$APART_ID\" ]", "  for f in \"$SIGNERS\" ",
+        "  apart python3 fetch_data.py", "  apart python3 fetch_cape.py", *COPY_BACK,
         "podman image exists \"$SITE_GOOD\" || podman tag \"$IMAGE_TAG\" ",
+        "if [ -n \"$NO_DATA\" ]; then last_good_data podman \"$SITE_GOOD\"; fi\n",
         "podman pull ", "podman build --pull ", "systemctl --user daemon-reload\n",
         "bring_in \"$SITE_FILTER\"\n", "put_live podman \"$SITE_UNIT\" ",
         "bring_in \"$TUNNEL_FILTER\"\n", "put_live podman \"$TUNNEL_UNIT\" ",
@@ -322,7 +345,8 @@ for label, (sh, steps) in ORDER.items():
     wrong = [step.strip() for step, where in zip(steps, at) if where < 0]
     check(not wrong and at == sorted(at), "%s: fetch, build, site live, tunnel live, prune, report -- each once, in that order%s"
           % (label, " (missing or repeated: %s)" % wrong if wrong else ""))
-    check(sh.rindex("with a WARNING (line above) ===") > at[-1],
+    check(sh.find('\nprintf \'%s\' "$NOT_CHECKED"\ncase "$NOT_CHECKED$BASE_REPORT" in WARNING*) WARNED=", with a WARNING (line above)"') > at[-1] > 0
+          and sh.count('$WARNED ==="\n') == 2,
           "%s: a warning is repeated in the closing line" % label)
 
 # The signed-commit gate is ONE piece of code kept in two files: the copies
@@ -344,16 +368,16 @@ for label, sh in (("docker", d_sh), ("podman", p_sh)):
           and sh.index('check_signers "$SIGNERS"') < calls[0] < sh.index("rm -rf css"),
           "%s: trust list checked, then the checkout verified, before the webroot is touched" % label)
 
-# Four more pieces of shared code: the log file, the base-image age check, the copying
-# back of the downloaded data, and the part that puts an image live and goes back if it
-# doesn't work. (update_log_test.sh and base_image_age_test.sh run the first two by
+# Five more pieces of shared code: the log file, the base-image age check, the copying
+# back of the downloaded data, the part that puts an image live and goes back if it
+# doesn't work, and the closing lines. (update_log_test.sh and base_image_age_test.sh run the first two by
 # themselves; update_run_test.sh runs all of them as part of whole runs.)
 def shared(sh, name):
     m = re.search(r"^# >>> %s.*?^# <<< %s[^\n]*\n" % (name, name), sh, re.M | re.S)
     return m.group(0) if m else ""
 
 
-for name in ("log file", "base-image age check", "copying the data back", "going live"):
+for name in ("log file", "base-image age check", "copying the data back", "going live", "closing lines"):
     check(shared(d_sh, name) and shared(d_sh, name) == shared(p_sh, name),
           "both scripts carry the \"%s\" block, byte-identical" % name)
 check(all(re.search(r'^# <<< log file[^\n]*\n(#[^\n]*\n)*exec > >\(trap \'\' INT TERM; plain_text \| tee -a "\$LOG"\) 2>&1\n'
@@ -411,8 +435,12 @@ check(borrowed.endswith("\na[2Jb\n") and trial.count("podman logs") == 1 and "\n
 d_rm = re.search(r"rm -rf (css [^\n]+)", d_sh).group(1)
 p_rm = re.search(r"rm -rf (css [^\n]+)", p_sh).group(1)
 check(d_rm == p_rm, "both scripts wipe the same webroot paths (%s)" % d_rm)
-d_out, p_out = (re.findall(r"for f in (js/[^;\n]+); do", sh) for sh in (d_sh, p_sh))
-check(d_out == p_out and len(set(d_out)) == 1, "both scripts copy back the same fetch outputs%s" % (" (%s)" % d_out[0] if d_out else ""))
+d_out, p_out = (re.findall(r'^DATA_FILES="([^"]+)"', sh, re.M) for sh in (d_sh, p_sh))
+check(d_out == p_out and len(d_out) == 1, "both scripts copy back the same fetch outputs%s" % (" (%s)" % d_out[0] if d_out else ""))
+# Podman's job runs under systemd, which would end all of it if the kernel had to end a
+# download for lack of memory.
+unit = quadlet(("deploy", "systemd", "webswr-update.service"))
+check(val(unit, "OOMPolicy") == ["continue"] and val(unit, "TimeoutStartSec") == ["1800"], "a download without limits doesn't end the whole job")
 
 print("\n== config surface ==")
 example = read("config.webswr.example")

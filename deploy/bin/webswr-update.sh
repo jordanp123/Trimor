@@ -18,7 +18,9 @@
 # the running containers keep serving last-known-good. Each container then has to
 # prove that it works on its new image; if it can't, the last image that did is
 # put back (see "going live" below), and so is its system-call filter if that is
-# new. The braces make bash parse the whole file before executing any of it, so the
+# new. Only the data may fail: then the run goes on with the data the site has, so that
+# nginx and the tunnel get their updates, and the log ends in DATA NOT UPDATED.
+# The braces make bash parse the whole file before executing any of it, so the
 # cp below replacing this script mid-run can't corrupt this run.
 #
 # Differences from the Docker variant, all consequences of being rootless:
@@ -159,7 +161,8 @@ open_log
 # left of a job as soon as the main script is done.
 exec > >(trap '' INT TERM; plain_text | tee -a "$LOG") 2>&1
 echo "=== update run started $(date -u +%FT%TZ) (podman, rootless) ==="
-trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ) ==="' ERR
+NO_DATA=""   # why this run has no new data, if it has none
+trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ)${NO_DATA:+, and the data was not updated} ==="' ERR
 
 CHECKOUT="$BASE/$CHECKOUT_DIR"
 
@@ -409,7 +412,7 @@ works() {
   done
   case "$rc" in
     125|126|127) # The engine couldn't run PROBE, which says nothing about PART.
-      # Carry on, but say so here and again beside the OK line.
+      # Carry on, but say so here and again beside the closing line.
       echo "$2: running, but NOT checked"
       NOT_CHECKED="${NOT_CHECKED}WARNING: $2 is running, but whether it works could not be checked ($said)
 "
@@ -460,8 +463,9 @@ rm -rf css data index.html js tools tests
 cp -r "$CHECKOUT_DIR"/* "$BASE/"
 cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 
-# Refresh live data. Each exits non-zero if a validation guard trips, which
-# aborts the deploy -- the committed data already in the image keeps serving.
+# Refresh live data. If a source is offline, a validation guard trips, or anything else
+# goes wrong with the data, the run goes on with the data the site has now: nginx and
+# the tunnel must get their security updates whatever the data does (last_good_data).
 # ORDER MATTERS: fetch_data first, because fetch_cape aligns its annual CAPE
 # series to market-data's year axis -- running it second means both files come
 # from the same morning's data (otherwise, each January the site would ship a
@@ -478,16 +482,17 @@ cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 # copy), so nothing they start outlives them, and they can't make themselves root of a
 # namespace to get at more of the kernel.
 APART_ID=60000
-# If this run is cut short, everything under that ID is ended, so it must not be
-# anybody else's. (-r: but one that has ended already, and only waits to be cleared
-# away, doesn't count.)
-if podman unshare pgrep -r R,S,D,T,t -U "$APART_ID" >/dev/null; then
-  echo "FATAL: something of this account already runs under ID $APART_ID -- the data download needs one to itself" >&2
-  false
-fi
-FETCHDIR="$(mktemp -d "${TMPDIR:-/tmp}/webswr-fetch.XXXXXX")"
+FETCHDIR=""
 # end_apart -- end whatever still runs under that ID. (pkill says 1 if nothing did.)
 end_apart() { podman unshare pkill -KILL -U "$APART_ID" || [ $? -eq 1 ]; }
+# clear_download -- nothing of the download stays behind. What it wrote belongs to the
+# other ID, so Podman has to remove it.
+clear_download() {
+  [ -n "$FETCHDIR" ] || return 0
+  end_apart || true
+  podman unshare rm -rf "$FETCHDIR" || true
+  FETCHDIR=""
+}
 # names_back -- a restart of the server starts whatever the two names below point at. If
 # this run stops after an image has been pulled or built, but before it has proved itself,
 # they go back to the last ones that did. (After a run that went well, they are the same.)
@@ -495,9 +500,7 @@ names_back() {
   podman tag "$SITE_GOOD" "$IMAGE_TAG" 2>/dev/null || true
   podman tag "$TUNNEL_GOOD" "$TUNNEL_IMAGE" 2>/dev/null || true
 }
-# However this run ends, nothing of the download stays behind. What it wrote belongs
-# to the other ID, so Podman has to remove it.
-trap 'end_apart || true; podman unshare rm -rf "$FETCHDIR" || true; names_back' EXIT
+trap 'clear_download; names_back' EXIT   # however this run ends
 
 # apart COMMAND... -- run COMMAND under that ID, with no privileges, no way to gain
 # any, and none of this script's environment. Once it ends, so has all it started.
@@ -508,57 +511,121 @@ apart() {
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$FETCHDIR/run" LC_ALL=C.UTF-8 "$@"
 }
 
-mkdir -p "$FETCHDIR/run/js"
-cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/"
-rm -rf "$FETCHDIR/run/tools/.cache" # always fetch fresh; no stale cache in the sandbox
-chmod 711 "$FETCHDIR"               # may be passed through, but not listed or changed
-chmod -R u=rwX,go=rX "$FETCHDIR/run"
-podman unshare chown -R "$APART_ID:$APART_ID" "$FETCHDIR/run"
-cd "$FETCHDIR/run/tools"
-
-# Prove it before anything is downloaded. There is no falling back to a download
-# that isn't set apart: the run stops here, and the site keeps its last good build.
-if [ "$(apart id -u || true)" != "$APART_ID" ] || ! apart test -w "$FETCHDIR/run/js"; then
-  echo "FATAL: the data download could not be given a user ID and process space of its own (podman unshare, tools/set_apart.py, setpriv)" >&2
-  false
-fi
-for f in "$SIGNERS" "$HOME/.local/share/containers/storage" "$XDG_RUNTIME_DIR/bus"; do
-  if apart test -r "$f"; then
-    echo "FATAL: the data download could read $f -- refusing to run it" >&2
-    false
+# get_data -- download the data, check it, and put it in the webroot. If anything goes
+# wrong, that is an error, and WHY says in a few words what it was. (Every step is checked
+# explicitly: bash ignores set -e in a function called from `||`.)
+get_data() {
+  local f
+  WHY="the download could not be set apart"
+  # When this is over, everything under that ID is ended, so it must not be anybody
+  # else's. (-r: but one that has ended already, and only waits to be cleared away,
+  # doesn't count.)
+  if podman unshare pgrep -r R,S,D,T,t -U "$APART_ID" >/dev/null; then
+    echo "FATAL: something of this account already runs under ID $APART_ID -- the data download needs one to itself" >&2
+    return 1
   fi
-done
-echo "data download: set apart, under user ID $APART_ID"
+  FETCHDIR="$(mktemp -d "${TMPDIR:-/tmp}/webswr-fetch.XXXXXX")" || return 1
+  # Always fetch fresh: no stale cache in there. The folder itself may be passed through
+  # (711), but not listed or changed.
+  mkdir -p "$FETCHDIR/run/js" &&
+    cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/" &&
+    rm -rf "$FETCHDIR/run/tools/.cache" &&
+    chmod 711 "$FETCHDIR" &&
+    chmod -R u=rwX,go=rX "$FETCHDIR/run" &&
+    podman unshare chown -R "$APART_ID:$APART_ID" "$FETCHDIR/run" &&
+    cd "$FETCHDIR/run/tools" || return 1
 
-apart python3 fetch_data.py --refresh
-apart python3 fetch_cape.py --refresh
+  # Prove it before anything is downloaded. There is no falling back to a download
+  # that isn't set apart.
+  if [ "$(apart id -u || true)" != "$APART_ID" ] || ! apart test -w "$FETCHDIR/run/js"; then
+    echo "FATAL: the data download could not be given a user ID and process space of its own (podman unshare, tools/set_apart.py, setpriv)" >&2
+    return 1
+  fi
+  for f in "$SIGNERS" "$HOME/.local/share/containers/storage" "$XDG_RUNTIME_DIR/bus"; do
+    if apart test -r "$f"; then
+      echo "FATAL: the data download could read $f -- refusing to run it" >&2
+      return 1
+    fi
+  done
+  echo "data download: set apart, under user ID $APART_ID"
+
+  WHY="the market data could not be downloaded, or was refused"
+  apart python3 fetch_data.py --refresh || return 1
+  WHY="the CAPE data could not be downloaded, or was refused"
+  apart python3 fetch_cape.py --refresh || return 1
+  WHY="the downloaded files were refused"
+  take_data
+}
 
 # >>> copying the data back ---------------------------------------------------
 # Byte-identical in update.sh and deploy/bin/webswr-update.sh: deploy_parity.py
 # compares the two copies.
+DATA_FILES="js/market-data.js js/cape-data.js data/market-data.json"
+
+# take_data -- put the downloaded files in the webroot, if they are what they should be.
+# (Every step is checked explicitly: bash ignores set -e in a function called from `||`.)
 #
 # Take only the files expected, and never through a link, be it the file or its folder:
 # nothing the download did may lead to another file being published. What gets checked,
 # and then published, is a copy in a folder that the download can't enter, so it is the
 # same file both times.
-cd "$BASE"
-mkdir -m 700 "$FETCHDIR/out" "$FETCHDIR/out/js" "$FETCHDIR/out/data"
-for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  if [ ! -h "$FETCHDIR/run/${f%/*}" ] && [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$FETCHDIR/out/$f"; fi
-  if [ -h "$FETCHDIR/out/$f" ] || [ ! -f "$FETCHDIR/out/$f" ]; then
-    echo "FATAL: fetch output $f is missing or not a regular file" >&2
-    false   # not `exit 1`: a failing command also logs the ABORTED line
+take_data() {
+  local f out="$FETCHDIR/out"
+  mkdir -m 700 "$out" "$out/js" "$out/data" || return 1
+  for f in $DATA_FILES; do
+    if [ ! -h "$FETCHDIR/run/${f%/*}" ] && [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$out/$f" || return 1; fi
+    if [ -h "$out/$f" ] || [ ! -f "$out/$f" ]; then
+      echo "FATAL: fetch output $f is missing or not a regular file" >&2
+      return 1
+    fi
+  done
+  # The two .js files run in every visitor's browser, so they must hold data and nothing
+  # else, and the figures already published must not have changed: the download checks
+  # that too, but not if somebody has taken it over. (This is the checkout's own, signed
+  # copy of the check.) What it reports is logged beside the closing line, where it
+  # can't scroll away.
+  DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$out")" || return 1
+  for f in $DATA_FILES; do cp "$out/$f" "$BASE/$f" || return 1; done
+}
+
+# last_good_data ENGINE IMAGE -- for a run without new data: put the data in the webroot
+# that the site has now, which is in IMAGE, the last one that worked. nginx and the
+# tunnel get their updates all the same, and the page keeps the date of its data, so it
+# says so itself once that is too old. This data goes through the same check again. If
+# it doesn't pass, or the repository has newer, the repository's copy is used, which came
+# with a signed commit. If that fails as well, the run ends here.
+# (Call it by itself, not from `if` or `||`, or set -e is off in here.)
+last_good_data() {
+  local f live="$BASE/.live-data"
+  for f in $DATA_FILES; do cp "$CHECKOUT/$f" "$BASE/$f"; done   # take_data may have got half-way
+  rm -rf "$live"
+  mkdir -m 700 "$live" "$live/js"
+  if site_data "$1" "$2" "$live" && DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$live" site)"; then
+    for f in js/market-data.js js/cape-data.js; do cp "$live/$f" "$BASE/$f"; done
+  else
+    echo "!! using the data in the repository instead of what the site has now" >&2
+    DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$CHECKOUT" repository)"
   fi
-done
-# The two .js files run in every visitor's browser, so they must hold data and nothing
-# else, and the figures already published must not have changed: the download checks that
-# too, but not if somebody has taken it over. (This is the checkout's own, signed copy of
-# the check.) What it reports is logged beside the OK line, where it can't scroll away.
-DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/out")"
-for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  cp "$FETCHDIR/out/$f" "$BASE/$f"
-done
+  rm -rf "$live"
+}
+
+# site_data ENGINE IMAGE DIR -- copy the two data files out of IMAGE, by way of a container
+# that is never started.
+site_data() {
+  local f id rc=0
+  [ -n "$2" ] && id="$("$1" create --pull=never --network=none "$2")" || return 1
+  for f in js/market-data.js js/cape-data.js; do
+    { "$1" cp "$id:/usr/share/nginx/html/$SUBPATH/$f" "$3/$f" && [ -f "$3/$f" ] && [ ! -h "$3/$f" ]; } || rc=1
+  done
+  "$1" rm "$id" >/dev/null || true
+  return "$rc"
+}
 # <<< copying the data back ---------------------------------------------------
+
+get_data || NO_DATA="$WHY"
+cd "$BASE"
+clear_download
+if [ -n "$NO_DATA" ]; then echo "!! no new data in this run: $NO_DATA. It goes on without." >&2; fi
 # <<< data download, set apart ------------------------------------------------
 
 # The tunnel token lives in a podman secret, so .env is not required here. Keep
@@ -594,6 +661,7 @@ bring_in() {
 # in use now takes its place. (A fresh install has neither yet.)
 podman image exists "$SITE_GOOD" || podman tag "$IMAGE_TAG" "$SITE_GOOD" 2>/dev/null || true
 podman image exists "$TUNNEL_GOOD" || podman tag "$TUNNEL_IMAGE" "$TUNNEL_GOOD" 2>/dev/null || true
+if [ -n "$NO_DATA" ]; then last_good_data podman "$SITE_GOOD"; fi
 
 # Refresh images and rebuild on the freshly-pulled base while the old
 # containers keep serving; a failed pull/build aborts here (set -e) with the
@@ -626,7 +694,7 @@ if [ "$TUNNEL_OK" = no ]; then
   false   # not `exit 1`: a failing command also logs the ABORTED line
 fi
 # How old is the nginx underneath? Read it before the prune can delete the base
-# image; it is logged last, beside the OK line, where it can't scroll away.
+# image; it is logged last, beside the closing line, where it can't scroll away.
 BASE_REPORT="$(base_image_report podman "$(base_image "$BASE/Dockerfile")")"
 
 # Prune LAST, once the new containers are up and protecting their images.
@@ -634,12 +702,20 @@ BASE_REPORT="$(base_image_report podman "$(base_image "$BASE/Dockerfile")")"
 # the host, podman or docker, are untouched.
 podman system prune -f -a
 
+# >>> closing lines -----------------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh. A run without new data has
+# a closing line of its own and an exit code of its own, so that nobody takes it for a
+# good one. (`exit 3`, not a failing command: that would log the ABORTED line.)
+[ -z "$NO_DATA" ] || echo "!! THE DATA WAS NOT UPDATED: $NO_DATA. Lines with FATAL or [FAIL] further up say more."
 echo "$DATA_REPORT"
 echo "$BASE_REPORT"
 printf '%s' "$NOT_CHECKED"
-case "$NOT_CHECKED$BASE_REPORT" in
-  WARNING*) echo "=== OK $(date -u +%FT%TZ), with a WARNING (line above) ===" ;;
-  *)        echo "=== OK $(date -u +%FT%TZ) ===" ;;
-esac
+case "$NOT_CHECKED$BASE_REPORT" in WARNING*) WARNED=", with a WARNING (line above)" ;; *) WARNED="" ;; esac
+if [ -n "$NO_DATA" ]; then
+  echo "=== DATA NOT UPDATED (exit 3) $(date -u +%FT%TZ); images and site code are up to date$WARNED ==="
+  exit 3
+fi
+echo "=== OK $(date -u +%FT%TZ)$WARNED ==="
 exit 0
+# <<< closing lines -----------------------------------------------------------
 }

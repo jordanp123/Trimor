@@ -106,9 +106,10 @@ echo ""
 
 # Nightly runs, start to finish: a new image or filter that makes a container crash,
 # never answer or never connect must be replaced by the last one that worked, and the
-# log must say so. Runs both update scripts as they are, with stand-ins for podman and
-# docker.
-echo "== nightly update runs (a new image or filter that doesn't work is taken back) =="
+# log must say so. And whatever goes wrong with the data, nothing of it may reach the
+# site, while nginx and the tunnel still get their updates. Runs both update scripts as
+# they are, with stand-ins for podman and docker.
+echo "== nightly update runs (what doesn't work is taken back, refused data never published) =="
 if bash "$DIR/tests/update_run_test.sh"; then :; else fail=1; fi
 echo ""
 

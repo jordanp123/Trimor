@@ -11,6 +11,8 @@ which gives up every privilege before it starts the download. It gets
 - user IDs of its own, with a limit of 0 on making more such spaces. Inside one,
   anybody is root and gets at parts of the kernel that are closed otherwise. Many
   kernel flaws can only be used that way.
+- a few minutes. A download that never ends would keep the nightly job from updating
+  nginx and the tunnel until systemd ends the whole job.
 
 If any of this fails, COMMAND isn't run. The exit code is COMMAND's own.
 """
@@ -18,11 +20,14 @@ import ctypes
 import os
 import signal
 import sys
+import time
 
 NEWNS, NEWUSER, NEWPID = 0x20000, 0x10000000, 0x20000000  # <linux/sched.h>
 NOSUID_NODEV_NOEXEC, REC, PRIVATE = 2 | 4 | 8, 0x4000, 0x40000  # <linux/mount.h>
 PDEATHSIG = 1  # <linux/prctl.h>
 LIMIT = "/proc/sys/user/max_user_namespaces"
+# For each of the two download scripts. With every source slow to answer, one needs about 4.
+SECONDS = 8 * 60
 
 
 def kernel(name, *args):
@@ -70,6 +75,10 @@ def result(pid):
     return 128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
 
 
+def time_is_up(*_):
+    raise TimeoutError
+
+
 def main(uid, command):
     own_ids = spaces_allowed()
     ready, tell_ready = os.pipe()
@@ -95,15 +104,24 @@ def main(uid, command):
         os.execvp(command[0], command)
 
     pid = start(middle)
-    os.close(tell_ready)
-    os.close(mapped)
-    if os.read(ready, 1) == b"x":
-        if own_ids:  # the same numbers inside as outside
-            for ids in ("uid_map", "gid_map"):
-                write("/proc/%d/%s" % (pid, ids), "0 0 1\n%d %d 1\n" % (uid, uid))
-        os.write(tell_mapped, b"x")
-    os.close(tell_mapped)
-    return result(pid)
+    signal.signal(signal.SIGALRM, time_is_up)
+    signal.alarm(SECONDS)
+    try:
+        os.close(tell_ready)
+        os.close(mapped)
+        if os.read(ready, 1) == b"x":
+            if own_ids:  # the same numbers inside as outside
+                for ids in ("uid_map", "gid_map"):
+                    write("/proc/%d/%s" % (pid, ids), "0 0 1\n%d %d 1\n" % (uid, uid))
+            os.write(tell_mapped, b"x")
+        os.close(tell_mapped)
+        return result(pid)
+    except TimeoutError:
+        os.kill(pid, signal.SIGKILL)  # which ends everything in the new space
+        os.waitpid(pid, 0)
+        time.sleep(1)  # the kernel needs a moment for that
+        print("FATAL: it took longer than %d seconds, so it was ended" % SECONDS, file=sys.stderr)
+        return 124
 
 
 if __name__ == "__main__":

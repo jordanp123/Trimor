@@ -578,7 +578,7 @@ def sanity(years, series, inflation, today=None):
 # year -- is a baseline today's run must reproduce. The nightly job puts
 # whatever passes its checks in front of every visitor with no person in the
 # loop, so a source that rewrote the past (a slip, a broken export, or someone
-# who got into it) has to stop the run rather than ship.
+# who got into it) must be refused rather than ship.
 #
 # The other checks cannot do this job. crosscheck() allows several points a
 # year, because it compares a January-to-January approximation with calendar-
@@ -588,8 +588,8 @@ def sanity(years, series, inflation, today=None):
 # Pairing the wrong months of Shiller's data, for another, moves pre-1928 stock
 # returns by 0.8pp a year and passes crosscheck() too.
 #
-# Damodaran does revise his own tables now and then. That now stops the
-# nightly run until a person has looked at the change: re-run with
+# Damodaran does revise his own tables now and then. The nightly run then goes
+# on without new data until a person has looked at the change: re-run with
 # --accept-history-change and commit the regenerated data, and the run after
 # compares like with like again. 0.05pp leaves room for a source printing more
 # decimals than before, and for nothing else.

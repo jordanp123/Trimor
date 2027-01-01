@@ -6,7 +6,8 @@
 # (set -e) and the running container keeps serving last-known-good. Each container
 # then has to prove that it works on its new image; if it can't, the image it ran
 # before is put back (see "going live" below), and so is its system-call filter if
-# that is new.
+# that is new. Only the data may fail: then the run goes on with the data the site has,
+# so that nginx and the tunnel get their updates, and the log ends in DATA NOT UPDATED.
 # The braces make bash parse the whole file before executing any of it, so the
 # cp below replacing this script mid-run can't corrupt this run.
 #
@@ -126,7 +127,8 @@ open_log
 # left of a job as soon as the main script is done.
 exec > >(trap '' INT TERM; plain_text | tee -a "$LOG") 2>&1
 echo "=== update run started $(date -u +%FT%TZ) ==="
-trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ) ==="' ERR
+NO_DATA=""   # why this run has no new data, if it has none
+trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ)${NO_DATA:+, and the data was not updated} ==="' ERR
 
 CHECKOUT="$BASE/$CHECKOUT_DIR"
 
@@ -382,7 +384,7 @@ works() {
   done
   case "$rc" in
     125|126|127) # The engine couldn't run PROBE, which says nothing about PART.
-      # Carry on, but say so here and again beside the OK line.
+      # Carry on, but say so here and again beside the closing line.
       echo "$2: running, but NOT checked"
       NOT_CHECKED="${NOT_CHECKED}WARNING: $2 is running, but whether it works could not be checked ($said)
 "
@@ -442,8 +444,9 @@ rm -rf css data index.html js tools tests
 cp -r "$CHECKOUT_DIR"/* "$BASE/"
 cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 
-# Refresh live data. Each exits non-zero if a validation guard trips, which
-# aborts the deploy -- the committed data already in the image keeps serving.
+# Refresh live data. If a source is offline, a validation guard trips, or anything else
+# goes wrong with the data, the run goes on with the data the site has now: nginx and
+# the tunnel must get their security updates whatever the data does (last_good_data).
 # ORDER MATTERS: fetch_data first, because fetch_cape aligns its annual CAPE
 # series to market-data's year axis -- running it second means both files come
 # from the same morning's data (otherwise, each January the site would ship a
@@ -468,51 +471,114 @@ apart() {
     --no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep \
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$FETCHDIR/run" LC_ALL=C.UTF-8 "$@"
 }
-FETCHDIR="$(mktemp -d /tmp/webswr-fetch.XXXXXX)"
+FETCHDIR=""
 # end_apart -- end a download that is still running: it is a child of this script, and
 # everything it started ends with it. (Not by user ID: others may run as FETCH_UID too.)
 # The second is for the kernel to clear up, so that nothing writes to the folder any more.
 end_apart() { if pkill -KILL -P $$ -f tools/set_apart.py; then sleep 1; fi; }
-# However this run ends, nothing of the download stays behind.
-trap 'end_apart; rm -rf "$FETCHDIR"' EXIT
-mkdir -p "$FETCHDIR/run/js"
-cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/"
-rm -rf "$FETCHDIR/run/tools/.cache" # always fetch fresh; no stale cache in the sandbox
-chmod 711 "$FETCHDIR"               # may be passed through, but not listed or changed
-chmod 700 "$FETCHDIR/run"
-chown -R "$FETCH_UID:$FETCH_UID" "$FETCHDIR/run"
-cd "$FETCHDIR/run/tools"
-apart python3 fetch_data.py --refresh
-apart python3 fetch_cape.py --refresh
+# clear_download -- nothing of the download stays behind.
+clear_download() {
+  [ -n "$FETCHDIR" ] || return 0
+  end_apart
+  rm -rf "$FETCHDIR" || true
+  FETCHDIR=""
+}
+trap clear_download EXIT   # however this run ends
+
+# get_data -- download the data, check it, and put it in the webroot. If anything goes
+# wrong, that is an error, and WHY says in a few words what it was. (Every step is checked
+# explicitly: bash ignores set -e in a function called from `||`.)
+get_data() {
+  WHY="the download could not be set apart"
+  FETCHDIR="$(mktemp -d /tmp/webswr-fetch.XXXXXX)" || return 1
+  # Always fetch fresh: no stale cache in there. The folder itself may be passed through
+  # (711), but not listed or changed.
+  mkdir -p "$FETCHDIR/run/js" &&
+    cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/" &&
+    rm -rf "$FETCHDIR/run/tools/.cache" &&
+    chmod 711 "$FETCHDIR" &&
+    chmod 700 "$FETCHDIR/run" &&
+    chown -R "$FETCH_UID:$FETCH_UID" "$FETCHDIR/run" &&
+    cd "$FETCHDIR/run/tools" || return 1
+
+  WHY="the market data could not be downloaded, or was refused"
+  apart python3 fetch_data.py --refresh || return 1
+  WHY="the CAPE data could not be downloaded, or was refused"
+  apart python3 fetch_cape.py --refresh || return 1
+  WHY="the downloaded files were refused"
+  take_data
+}
 
 # >>> copying the data back ---------------------------------------------------
 # Byte-identical in update.sh and deploy/bin/webswr-update.sh: deploy_parity.py
 # compares the two copies.
+DATA_FILES="js/market-data.js js/cape-data.js data/market-data.json"
+
+# take_data -- put the downloaded files in the webroot, if they are what they should be.
+# (Every step is checked explicitly: bash ignores set -e in a function called from `||`.)
 #
 # Take only the files expected, and never through a link, be it the file or its folder:
 # nothing the download did may lead to another file being published. What gets checked,
 # and then published, is a copy in a folder that the download can't enter, so it is the
 # same file both times.
-cd "$BASE"
-mkdir -m 700 "$FETCHDIR/out" "$FETCHDIR/out/js" "$FETCHDIR/out/data"
-for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  if [ ! -h "$FETCHDIR/run/${f%/*}" ] && [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$FETCHDIR/out/$f"; fi
-  if [ -h "$FETCHDIR/out/$f" ] || [ ! -f "$FETCHDIR/out/$f" ]; then
-    echo "FATAL: fetch output $f is missing or not a regular file" >&2
-    false   # not `exit 1`: a failing command also logs the ABORTED line
+take_data() {
+  local f out="$FETCHDIR/out"
+  mkdir -m 700 "$out" "$out/js" "$out/data" || return 1
+  for f in $DATA_FILES; do
+    if [ ! -h "$FETCHDIR/run/${f%/*}" ] && [ -f "$FETCHDIR/run/$f" ]; then cp -P "$FETCHDIR/run/$f" "$out/$f" || return 1; fi
+    if [ -h "$out/$f" ] || [ ! -f "$out/$f" ]; then
+      echo "FATAL: fetch output $f is missing or not a regular file" >&2
+      return 1
+    fi
+  done
+  # The two .js files run in every visitor's browser, so they must hold data and nothing
+  # else, and the figures already published must not have changed: the download checks
+  # that too, but not if somebody has taken it over. (This is the checkout's own, signed
+  # copy of the check.) What it reports is logged beside the closing line, where it
+  # can't scroll away.
+  DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$out")" || return 1
+  for f in $DATA_FILES; do cp "$out/$f" "$BASE/$f" || return 1; done
+}
+
+# last_good_data ENGINE IMAGE -- for a run without new data: put the data in the webroot
+# that the site has now, which is in IMAGE, the last one that worked. nginx and the
+# tunnel get their updates all the same, and the page keeps the date of its data, so it
+# says so itself once that is too old. This data goes through the same check again. If
+# it doesn't pass, or the repository has newer, the repository's copy is used, which came
+# with a signed commit. If that fails as well, the run ends here.
+# (Call it by itself, not from `if` or `||`, or set -e is off in here.)
+last_good_data() {
+  local f live="$BASE/.live-data"
+  for f in $DATA_FILES; do cp "$CHECKOUT/$f" "$BASE/$f"; done   # take_data may have got half-way
+  rm -rf "$live"
+  mkdir -m 700 "$live" "$live/js"
+  if site_data "$1" "$2" "$live" && DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$live" site)"; then
+    for f in js/market-data.js js/cape-data.js; do cp "$live/$f" "$BASE/$f"; done
+  else
+    echo "!! using the data in the repository instead of what the site has now" >&2
+    DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$CHECKOUT" repository)"
   fi
-done
-# The two .js files run in every visitor's browser, so they must hold data and nothing
-# else, and the figures already published must not have changed: the download checks that
-# too, but not if somebody has taken it over. (This is the checkout's own, signed copy of
-# the check.) What it reports is logged beside the OK line, where it can't scroll away.
-DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/out")"
-for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  cp "$FETCHDIR/out/$f" "$BASE/$f"
-done
+  rm -rf "$live"
+}
+
+# site_data ENGINE IMAGE DIR -- copy the two data files out of IMAGE, by way of a container
+# that is never started.
+site_data() {
+  local f id rc=0
+  [ -n "$2" ] && id="$("$1" create --pull=never --network=none "$2")" || return 1
+  for f in js/market-data.js js/cape-data.js; do
+    { "$1" cp "$id:/usr/share/nginx/html/$SUBPATH/$f" "$3/$f" && [ -f "$3/$f" ] && [ ! -h "$3/$f" ]; } || rc=1
+  done
+  "$1" rm "$id" >/dev/null || true
+  return "$rc"
+}
 # <<< copying the data back ---------------------------------------------------
 
+get_data || NO_DATA="$WHY"
 cd "$BASE"
+clear_download
+if [ -n "$NO_DATA" ]; then echo "!! no new data in this run: $NO_DATA. It goes on without." >&2; fi
+
 chown -R "$APP_UID:$APP_UID" ./*   # match the website container's user (config.webswr)
 chown root:root .env config.webswr
 chmod 600 .env
@@ -544,6 +610,7 @@ SITE_GOOD="$(docker inspect -f '{{.Image}}' "$STACK_NAME" 2>/dev/null || true)"
 TUNNEL_GOOD="$(docker inspect -f '{{.Image}}' "cloudflared-tunnel-$STACK_NAME" 2>/dev/null || true)"
 SITE_IMAGE="$(docker compose config --images website)"
 TUNNEL_IMAGE="$(docker compose config --images cloudflare_tunnel)"
+if [ -n "$NO_DATA" ]; then last_good_data docker "$SITE_GOOD"; fi
 
 docker compose pull
 docker compose build --pull
@@ -564,7 +631,7 @@ if [ "$TUNNEL_OK" = no ]; then
   false   # not `exit 1`: a failing command also logs the ABORTED line
 fi
 # How old is the nginx underneath? Read it before the prune can delete the base
-# image; it is logged last, beside the OK line, where it can't scroll away.
+# image; it is logged last, beside the closing line, where it can't scroll away.
 # Docker's builder doesn't list the base images it uses, so fetch it by name.
 BASE_IMAGE="$(base_image "$BASE/Dockerfile")"
 docker pull --quiet "$BASE_IMAGE" >/dev/null || true
@@ -572,12 +639,20 @@ BASE_REPORT="$(base_image_report docker "$BASE_IMAGE")"
 
 docker system prune -f -a
 
+# >>> closing lines -----------------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh. A run without new data has
+# a closing line of its own and an exit code of its own, so that nobody takes it for a
+# good one. (`exit 3`, not a failing command: that would log the ABORTED line.)
+[ -z "$NO_DATA" ] || echo "!! THE DATA WAS NOT UPDATED: $NO_DATA. Lines with FATAL or [FAIL] further up say more."
 echo "$DATA_REPORT"
 echo "$BASE_REPORT"
 printf '%s' "$NOT_CHECKED"
-case "$NOT_CHECKED$BASE_REPORT" in
-  WARNING*) echo "=== OK $(date -u +%FT%TZ), with a WARNING (line above) ===" ;;
-  *)        echo "=== OK $(date -u +%FT%TZ) ===" ;;
-esac
+case "$NOT_CHECKED$BASE_REPORT" in WARNING*) WARNED=", with a WARNING (line above)" ;; *) WARNED="" ;; esac
+if [ -n "$NO_DATA" ]; then
+  echo "=== DATA NOT UPDATED (exit 3) $(date -u +%FT%TZ); images and site code are up to date$WARNED ==="
+  exit 3
+fi
+echo "=== OK $(date -u +%FT%TZ)$WARNED ==="
 exit 0
+# <<< closing lines -----------------------------------------------------------
 }
