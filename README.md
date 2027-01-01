@@ -9,11 +9,13 @@ server, no tracking, and **zero runtime dependencies**.
 
 - **Historical engine** — replays every N-year retirement that fits the dataset
   (e.g. with data through 2025, a 30-year plan is tested starting 1871, 1872, … 1996).
-- **Monte Carlo** — three methods, run off the UI thread in a Web Worker:
-  *bootstrap* (resample years), *block bootstrap* (resample runs of consecutive
-  years), and *parametric* (normal distribution fit to history).
+- **Monte Carlo** — four methods, run off the UI thread in a Web Worker:
+  *block bootstrap* (resample runs of consecutive years) with runs of varying
+  length, the default, or of a fixed one, *bootstrap* (resample single years), and
+  *parametric* (normal distribution fit to history).
 - **Withdrawal strategies** — Constant dollar (the “4% rule”), Percentage of
-  portfolio, Guyton-Klinger guardrails, and VPW (variable percentage).
+  portfolio, CAPE-based (Big ERN's dynamic rule), Guyton-Klinger guardrails, and VPW
+  (variable percentage).
 - **Asset classes** — stocks, 10-yr Treasuries, cash (T-bills), gold, plus
   corporate bonds, real estate and US small-cap. Annual rebalancing.
 - **Cash flows** — Social Security / pensions and one-off or recurring

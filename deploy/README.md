@@ -286,8 +286,8 @@ the kernel ends everything it started.
   anything else that only the deploy account may read or change.
 - **It can't make** a namespace. In one of those it would be root and reach parts of the
   kernel that are closed to it otherwise, which many kernel break-outs need.
-- **It still can reach** the internet and your local network, and files that every user
-  of the server may read.
+- **It still can reach** the internet, your local network, services on the server itself
+  such as SSH, and files that every user of the server may read.
 - **Before anything is downloaded**, the script checks that the separation works. If
   it doesn't, the run ends in `ABORTED`. It never downloads without it.
 - **Before anything is published**, the files are copied to a folder the download can't
