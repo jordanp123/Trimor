@@ -50,6 +50,12 @@ echo "== data pipeline (year rollover, Shiller workbook rules) =="
 if python3 "$DIR/tools/test_pipeline.py"; then :; else fail=1; fi
 echo ""
 
+# The data files run as scripts in every visitor's browser, so the nightly job may
+# publish them only if they hold data and nothing else.
+echo "== data files hold nothing but data =="
+if python3 "$DIR/tests/only_data_test.py"; then :; else fail=1; fi
+echo ""
+
 # The stdlib .xls reader the data pipeline uses for its Shiller cross-check.
 echo "== xls reader (OLE2 + BIFF8) =="
 if python3 "$DIR/tools/test_xls.py"; then :; else fail=1; fi

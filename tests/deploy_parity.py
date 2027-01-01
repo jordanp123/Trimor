@@ -37,8 +37,8 @@ def read(*parts):
 
 # Differences that are intentional, so the test documents rather than flags them.
 ACCEPTED_DIFFS = """
-  - podman has no FETCH_UID/setpriv drop: rootless already runs unprivileged
-    and cannot switch UIDs. It keeps the staging dir + symlink-guarded copy-back.
+  - FETCH_UID is docker's. Podman's script runs the fetchers under one of the
+    account's extra IDs instead (podman unshare + setpriv), a fixed number.
   - podman has no chown block: rootless maps UIDs through subuid, and image
     content arrives via COPY at build time.
   - the tunnel token is a podman secret rather than .env.
@@ -223,6 +223,7 @@ for label, needle in (
     ("refuses a hostile SUBPATH", r"SUBPATH must be a plain path segment"),
     ("fetches into a throwaway staging dir", r"mktemp -d"),
     ("refuses symlinked fetch output", r"is missing or not a regular file"),
+    ("runs the fetchers under an ID of their own, unable to gain privileges", r"setpriv --reuid=\S+ --regid=\S+ --clear-groups [^#]*?--no-new-privs"),
 ):
     check(re.search(needle, d_sh) and re.search(needle, p_sh),
           "both scripts: %s" % label)
@@ -230,7 +231,9 @@ for label, needle in (
 # Ordering invariants -- the failsafes that make a broken deploy survivable. Every
 # step is matched at the start of a line and must be there exactly once, so
 # neither a comment nor a second copy can satisfy (or hide) one.
+#   - podman checks that the download is set apart before it downloads anything;
 #   - fetch_data before fetch_cape: CAPE aligns to its year axis;
+#   - the files are checked to hold only data before they are copied back;
 #   - the filters in use are set aside before the new ones overwrite them (docker), or
 #     each new one goes in just before its container is checked (podman);
 #   - podman notes its last-good images before the pull and build take their names;
@@ -244,11 +247,14 @@ ORDER = {
         "for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do\n", "cp -r \"$CHECKOUT_DIR\"/* \"$BASE/\"\n",
         "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_data.py",
         "setpriv --reuid=\"$FETCH_UID\" --regid=\"$FETCH_UID\" --clear-groups --no-new-privs python3 fetch_cape.py",
+        "python3 -I \"$CHECKOUT/tools/only_data.py\" ", "  cp \"$FETCHDIR/$f\" \"$BASE/$f\"\n",
         "SITE_GOOD=", "docker compose pull\n", "docker compose build --pull\n",
         "put_live docker website ", "put_live docker cloudflare_tunnel ",
         "BASE_REPORT=\"$(base_image_report docker ", "docker system prune -f -a\n", "echo \"$BASE_REPORT\"\n"]),
     "podman": (p_sh, [
-        "python3 fetch_data.py", "python3 fetch_cape.py",
+        "if [ \"$(apart id -u || true)\" != \"$APART_ID\" ]", "for f in \"$SIGNERS\" ",
+        "apart python3 fetch_data.py", "apart python3 fetch_cape.py", "end_apart\n",
+        "python3 -I \"$CHECKOUT/tools/only_data.py\" ", "  cp \"$FETCHDIR/run/$f\" \"$BASE/$f\"\n",
         "podman image exists \"$SITE_GOOD\" || podman tag \"$IMAGE_TAG\" ",
         "podman pull ", "podman build --pull ", "systemctl --user daemon-reload\n",
         "bring_in \"$SITE_FILTER\"\n", "put_live podman \"$SITE_UNIT\" ",
@@ -350,7 +356,7 @@ d_rm = re.search(r"rm -rf (css [^\n]+)", d_sh).group(1)
 p_rm = re.search(r"rm -rf (css [^\n]+)", p_sh).group(1)
 check(d_rm == p_rm, "both scripts wipe the same webroot paths (%s)" % d_rm)
 d_out, p_out = (re.findall(r"for f in (js/[^;\n]+); do", sh) for sh in (d_sh, p_sh))
-check(d_out == p_out and len(d_out) == 1, "both scripts copy back the same fetch outputs%s" % (" (%s)" % d_out[0] if d_out else ""))
+check(d_out == p_out and len(set(d_out)) == 1, "both scripts copy back the same fetch outputs%s" % (" (%s)" % d_out[0] if d_out else ""))
 
 print("\n== config surface ==")
 example = read("config.webswr.example")

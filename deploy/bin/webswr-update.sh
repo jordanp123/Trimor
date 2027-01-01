@@ -22,9 +22,9 @@
 # cp below replacing this script mid-run can't corrupt this run.
 #
 # Differences from the Docker variant, all consequences of being rootless:
-#   * no setpriv privilege drop and no chowns -- the whole script already runs
-#     unprivileged, and an unprivileged user cannot switch UIDs anyway. The
-#     fetchers keep their throwaway staging dir and symlink-guarded copy-back.
+#   * the whole script already runs unprivileged, so there are no chowns. The data
+#     fetchers do get a user ID of their own, but one of this account's extra IDs,
+#     through `podman unshare`: see "data download, set apart" below.
 #   * APP_UID / TUNNEL_UID / STACK_NAME are not read here: quadlet files are
 #     systemd units and do not expand ${VAR}, so deploy/install.sh writes those
 #     values into the units once, from the same config.webswr.
@@ -467,28 +467,78 @@ cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 # from the same morning's data (otherwise, each January the site would ship a
 # market file with one more year than the CAPE file).
 #
-# The fetchers parse HTML from the internet -- the only untrusted input this
-# host processes. Rootless already denies them privilege, so there is no UID to
-# drop to; they still run in a throwaway staging dir (never in the webroot) and
-# only the three expected outputs are copied back, refusing symlinks.
+# >>> data download, set apart ------------------------------------------------
+# The fetchers read web pages and a workbook from the internet, the only untrusted
+# input this host processes. So they run under a user ID of their own: one of the
+# extra IDs (/etc/subuid) that belong to this account for its containers. That ID
+# owns nothing but the throwaway folder below. It can't read this account's private
+# files (the tunnel token, the list of trusted keys) or change anything of this
+# account's, this script included. 60000 is used by neither container.
+APART_ID=60000
+# Everything under that ID is ended below, so it must not be anybody else's. (-r: but
+# one that has ended already, and only waits to be cleared away, doesn't count.)
+if podman unshare pgrep -r R,S,D,T,t -U "$APART_ID" >/dev/null; then
+  echo "FATAL: something of this account already runs under ID $APART_ID -- the data download needs one to itself" >&2
+  false
+fi
 FETCHDIR="$(mktemp -d "${TMPDIR:-/tmp}/webswr-fetch.XXXXXX")"
-trap 'rm -rf "$FETCHDIR"' EXIT
-cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/"
-rm -rf "$FETCHDIR/tools/.cache" # always fetch fresh; no stale cache in the sandbox
-mkdir -p "$FETCHDIR/js"
-cd "$FETCHDIR/tools"
-python3 fetch_data.py --refresh
-python3 fetch_cape.py --refresh
+# end_apart -- end whatever still runs under that ID. (pkill says 1 if nothing did.)
+end_apart() { podman unshare pkill -KILL -U "$APART_ID" || [ $? -eq 1 ]; }
+# However this run ends, nothing of the download stays behind. What it wrote belongs
+# to the other ID, so Podman has to remove it.
+trap 'end_apart || true; podman unshare rm -rf "$FETCHDIR" || true' EXIT
+
+# apart COMMAND... -- run COMMAND under that ID, with no privileges, no way to gain
+# any, and none of this script's environment.
+apart() {
+  podman unshare setpriv --reuid="$APART_ID" --regid="$APART_ID" --clear-groups \
+    --no-new-privs --bounding-set=-all --inh-caps=-all \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$FETCHDIR/run" LC_ALL=C.UTF-8 "$@"
+}
+
+mkdir -p "$FETCHDIR/run/js"
+cp -r "$BASE/tools" "$BASE/data" "$FETCHDIR/run/"
+rm -rf "$FETCHDIR/run/tools/.cache" # always fetch fresh; no stale cache in the sandbox
+chmod 711 "$FETCHDIR"               # may be passed through, but not listed or changed
+chmod -R u=rwX,go=rX "$FETCHDIR/run"
+podman unshare chown -R "$APART_ID:$APART_ID" "$FETCHDIR/run"
+cd "$FETCHDIR/run/tools"
+
+# Prove it before anything is downloaded. There is no falling back to a download
+# that isn't set apart: the run stops here, and the site keeps its last good build.
+if [ "$(apart id -u || true)" != "$APART_ID" ] || ! apart test -w "$FETCHDIR/run/js"; then
+  echo "FATAL: the data download could not be given a user ID of its own (podman unshare, setpriv)" >&2
+  false
+fi
+for f in "$SIGNERS" "$HOME/.local/share/containers/storage" "$XDG_RUNTIME_DIR/bus"; do
+  if apart test -r "$f"; then
+    echo "FATAL: the data download could read $f -- refusing to run it" >&2
+    false
+  fi
+done
+echo "data download: set apart, under user ID $APART_ID"
+
+apart python3 fetch_data.py --refresh
+apart python3 fetch_cape.py --refresh
+# Nothing it started may live on and change the files while they are copied.
+end_apart
+
 # Copy back ONLY the expected outputs, refusing symlinks -- nothing from the
 # fetch stage may redirect a write into a file that is then served publicly.
 cd "$BASE"
 for f in js/market-data.js js/cape-data.js data/market-data.json; do
-  if [ -h "$FETCHDIR/$f" ] || [ ! -f "$FETCHDIR/$f" ]; then
+  if [ -h "$FETCHDIR/run/$f" ] || [ ! -f "$FETCHDIR/run/$f" ]; then
     echo "FATAL: fetch output $f is missing or not a regular file" >&2
     false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
-  cp "$FETCHDIR/$f" "$BASE/$f"
 done
+# The two .js files run in every visitor's browser, so they must hold data and nothing
+# else. (This is the checkout's own, signed copy of the check.)
+python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR/run"
+for f in js/market-data.js js/cape-data.js data/market-data.json; do
+  cp "$FETCHDIR/run/$f" "$BASE/$f"
+done
+# <<< data download, set apart ------------------------------------------------
 
 # The tunnel token lives in a podman secret, so .env is not required here. Keep
 # a leftover one locked down anyway (an `if` -- not `&&` -- so a missing file

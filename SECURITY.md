@@ -180,6 +180,9 @@ fail. Run it all with `sh tests/run.sh`.
   file host, under his account, with the expected file name. The workbook is a
   binary `.xls` parsed by the stdlib-only, bounds-checked `tools/xls.py`, and its
   columns must match fixed historical values before anything is used.
+  The scripts run under a user ID of their own that can't read the deploy account's
+  secrets or change its files, and their output is published only if it is plain
+  data: see "The data download is set apart" below.
 
 ## Deployment hardening (recommended)
 
@@ -205,6 +208,18 @@ any refusal aborts the run with the site still serving the last build that
 passed. `tests/signed_deploy_test.sh` runs the gate's exact code against real
 signed, unsigned and foreign-signed commits. Setup: "Signed commits" in
 `deploy/README.md`.
+
+**The data download is set apart.** The download scripts parse what other people's
+servers send, so a flaw in that parsing must not open up the rest. Both update
+scripts run them under a user ID that owns only a throwaway folder (`FETCH_UID`
+under Docker, one of the account's spare container IDs under Podman), without
+privileges. It can't read the tunnel token or change the list of trusted keys or the
+update script. The Podman script checks that before it downloads anything, and stops
+if it isn't so. Two of the resulting files run as scripts in every visitor's browser,
+so `tools/only_data.py` refuses them unless they are comments, one assignment of plain
+JSON and, for the CAPE file, one fixed line. What is left: that ID can still use the
+network, and false but plausible numbers are for the history and range checks above to
+catch. `tests/only_data_test.py` and `tests/update_run_test.sh` cover this.
 
 **A base image that stops being updated is reported.** The nightly rebuild pulls
 the nginx image afresh, but that brings security fixes only while its publisher

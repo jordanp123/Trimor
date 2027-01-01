@@ -478,6 +478,11 @@ for f in js/market-data.js js/cape-data.js data/market-data.json; do
     echo "FATAL: fetch output $f is missing or not a regular file" >&2
     false   # not `exit 1`: a failing command also logs the ABORTED line
   fi
+done
+# The two .js files run in every visitor's browser, so they must hold data and nothing
+# else. (This is the checkout's own, signed copy of the check.)
+python3 -I "$CHECKOUT/tools/only_data.py" "$FETCHDIR"
+for f in js/market-data.js js/cape-data.js data/market-data.json; do
   cp "$FETCHDIR/$f" "$BASE/$f"
 done
 

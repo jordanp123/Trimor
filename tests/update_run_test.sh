@@ -173,6 +173,7 @@ case "$*" in
   "exec "*) shift; probe_tunnel webswr-cloudflared.service "$@" ;;
   "images --format "*) grep . "$W"/names/* | sed 's/.*names.//' ;;
   "system prune -f -a") prune ;;
+  "unshare "*) shift; exec "$@" ;;   # the same user, seen as the owner of the extra IDs
   *) odd "$@" ;;
 esac
 SH
@@ -224,8 +225,22 @@ cat > "$T/bin/timeout" <<'SH'
 shift 3
 LIMIT=30 exec "$@"
 SH
-printf '#!/bin/sh\nwhile case "$1" in --*) true;; *) false;; esac; do shift; done\nexec "$@"\n' > "$T/bin/setpriv"
+cat > "$T/bin/setpriv" <<'SH'
+#!/bin/sh
+# Nobody can really change users here. What the download's own checks ask is answered
+# as if that had worked, or not ("$W/apart": no-id, can-read).
+while case "$1" in --*) true;; *) false;; esac; do shift; done
+read -r apart 2>/dev/null < "$W/apart" || apart=works
+case "$*" in
+  *" id -u") [ "$apart" != no-id ] || { echo "setpriv: setresuid failed" >&2; exit 127; }; echo 60000; exit ;;
+  *" test -r "*) [ "$apart" = can-read ]; exit ;;
+esac
+# (The stand-ins below need $W, which the real script's `env -i` takes away.)
+if [ "$1 $2" = "env -i" ]; then shift 2; exec env "$@"; fi
+exec "$@"
+SH
 for c in chown pkill; do printf '#!/bin/sh\necho "%s $*" >> "$W/calls"\n' "$c" > "$T/bin/$c"; done
+printf '#!/bin/sh\nexit 1\n' > "$T/bin/pgrep"   # nothing runs under the download's ID
 chmod +x "$T"/bin/*
 
 # ---- one signed checkout of this repo, with stand-ins for the data fetchers ----
@@ -236,12 +251,14 @@ import os, pathlib
 root = pathlib.Path(__file__).resolve().parents[1]
 (root / "data" / "market-data.json").write_text("{}")
 if not os.path.exists(os.environ["W"] + "/fetch-empty"):
-    (root / "js" / "market-data.js").write_text("fresh")
+    (root / "js" / "market-data.js").write_text("alert(1)" if os.path.exists(os.environ["W"] + "/fetch-code") else 'self.SWR_DATA = {};\n')
 PY
 cat > "$T/up/tools/fetch_cape.py" <<'PY'
 import pathlib
-(pathlib.Path(__file__).resolve().parents[1] / "js" / "cape-data.js").write_text("fresh")
+(pathlib.Path(__file__).resolve().parents[1] / "js" / "cape-data.js").write_text(
+    "self.SWR_CAPE = {};\nif (typeof self !== 'undefined' && self.SWR_DATA) self.SWR_DATA.cape = self.SWR_CAPE.capeAnnual;\n")
 PY
+cp "$ROOT/tools/only_data.py" "$T/up/tools/"
 touch "$T/up/js/a.js" "$T/up/css/a.css" "$T/up/data/a" "$T/up/tests/a"
 ssh-keygen -q -t ed25519 -N '' -C t -f "$T/key"
 git init -q "$T/up" && git -C "$T/up" symbolic-ref HEAD refs/heads/main && git -C "$T/up" add -A &&
@@ -370,6 +387,9 @@ scenario() {
   case "$label" in
     *"build fails"*) : > "$W/build-fails" ;;
     *"fetch leaves nothing"*) : > "$W/fetch-empty" ;;
+    *"fetch brings a program"*) : > "$W/fetch-code" ;;
+    *"fetch can't be set apart"*) echo no-id > "$W/apart" ;;
+    *"fetch could read the keys"*) echo can-read > "$W/apart" ;;
     *"after a reboot"*) # the start-up build has already replaced the good image by a bad one
       echo mute > "$W/images/site-boot"; echo site-boot > "$W/names/$n1"; echo "c0-site-boot site-boot 0" > "$W/parts/$p1"
       echo site-old > "$W/names/localhost_webswr-website:last-good" ;;
@@ -397,7 +417,7 @@ scenario() {
   [ "$(runs "$p2")" = "$tunnel" ] || problem="$problem; the tunnel runs $(runs "$p2"), not $tunnel"
   # A name must never be left on an image that was turned down, or lost.
   if [ "$site" != none ] && [ -f "$W/parts/$p1" ] && [ "$(cat "$W/names/$n1" 2>/dev/null)" != "$site" ]; then
-    case "$label" in *"build fails"*|*"fetch leaves"*) ;; *) problem="$problem; its name points at '$(cat "$W/names/$n1" 2>/dev/null)'" ;; esac
+    case "$label" in *"build fails"*|*"data fetch"*) ;; *) problem="$problem; its name points at '$(cat "$W/names/$n1" 2>/dev/null)'" ;; esac
   fi
   if [ "$end" = aborted ]; then
     ! grep -q prune "$W/calls" || problem="$problem; pruned after a failure"
@@ -409,7 +429,7 @@ scenario() {
     # Always what runs in the end -- unless nothing has ever worked, or the run
     # stopped before it got that far.
     case "$label" in
-      "the site fails on the very first run"*|*"fetch leaves"*) site="" tunnel="" ;;
+      "the site fails on the very first run"*|*"data fetch"*) site="" tunnel="" ;;
       "the tunnel fails on the very first run") tunnel="" ;;
     esac
     for got in "webswr-website $site" "webswr-cloudflared $tunnel"; do
@@ -438,7 +458,7 @@ scenario() {
   # The log may only call working what was seen to work.
   case "$end" in
     ok) want=2 ;; warning) want=1 ;;
-    *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"fetch leaves"*|"the tunnel's older"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
+    *) case "$label" in "the site's older"*|*"first run"*|*"build fails"*|*"data fetch"*|"the tunnel's older"*) want="" ;; "the site"*) want=1 ;; *) want=2 ;; esac ;;
   esac
   got=$(grep -c "^[a-z_.-]*: running and working$" "$log")
   [ -z "$want" ] || [ "$got" -eq "$want" ] || problem="$problem; $got parts are called working, not $want"
@@ -463,7 +483,7 @@ run_all() {
     [ -n "$label" ] || continue
     n=$((n + 1))
     for engine in podman docker; do
-      case "$label$engine" in *"after a reboot"*docker) continue ;; esac
+      case "$label$engine" in *"after a reboot"*docker|*"be set apart"*docker|*"read the keys"*docker) continue ;; esac
       ( scenario "$n" "$engine" "$label" "$sn" "$so" "$tn" "$to" "$end" "$site" "$tunnel" "$text" "$sf" "$tf" \
           > "$T/result-$engine-$(printf %02d "$n")" 2>&1 ) &
       running=$((running + 1))
@@ -499,6 +519,9 @@ the site can't be checked|blind|ok|ok|ok|warning|site-new|tunnel-new|WARNING: we
 the tunnel can't be checked|ok|ok|blind|ok|warning|site-new|tunnel-new|WARNING: .*cloudflare.*could not be checked
 the build fails|ok|ok|ok|ok|aborted|site-old|tunnel-old|
 the data fetch leaves nothing behind|ok|ok|ok|ok|aborted|site-old|tunnel-old|is missing or not a regular file
+the data fetch brings a program along|ok|ok|ok|ok|aborted|site-old|tunnel-old|holds something other than data
+the data fetch can't be set apart|ok|ok|ok|ok|aborted|site-old|tunnel-old|could not be given a user ID of its own
+the data fetch could read the keys|ok|ok|ok|ok|aborted|site-old|tunnel-old|refusing to run it
 both new filters work|ok|ok|ok|ok|ok|site-new|tunnel-new|running and working|fine>new|fine>new
 the site doesn't start with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|web.* is running again on the last image and filter that worked|nostart>old|fine>waiting
 the site doesn't answer with its new filter|ok|ok|ok|ok|aborted|site-old|tunnel-old|running but does not work: no answer|mute>old

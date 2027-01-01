@@ -259,6 +259,7 @@ js/worker.js          Web Worker (heavy Monte Carlo / solver)
 data/market-data.json GENERATED: same data as JSON, for diffing/audit
 tools/fetch_data.py   reproducible data pipeline (Python stdlib only)
 tools/fetch_cape.py   CAPE series + current valuation, same rules
+tools/only_data.py    refuses downloaded data files that hold anything but data
 tools/shiller.py      finds, reads and checks Robert Shiller's workbook (via tools/xls.py)
 tests/                headless tests (engine, UI smoke, security, deployment)
 deploy/               the rootless Podman deployment, and both containers' system-call filters
