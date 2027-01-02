@@ -88,7 +88,7 @@ path) lives in **one file**:
    make the tunnel in the Cloudflare Zero Trust dashboard and route your
    hostname/path to `http://<STACK_NAME>:8080`
 4. List the key(s) allowed to deploy in `/root/.config/webswr/allowed_signers` —
-   `update.sh` refuses any commit not signed by one of them (see
+   `update.sh` takes over no commit that isn't signed by one of them (see
    [Signed commits](deploy/README.md#signed-commits-the-deploy-gate))
 5. `curl -fsSLO https://raw.githubusercontent.com/jordanp123/Trimor/main/update.sh`
    (or your fork) and run `bash update.sh` — it clones, fetches fresh data,
@@ -135,10 +135,10 @@ scripts warn when the nginx image they build on has stopped being updated, and a
 third that their log starts a new file each week without losing a line. Two more
 cover the containers themselves: one works out what the system-call filters
 would answer, for calls that must be refused and for calls the programs need;
-the other runs both update scripts from start to finish through more than 50
+the other runs both update scripts from start to finish through more than 70
 situations, such as a new image that crashes, one that tries to forge the log,
-a new filter that gets in a program's way, or a download that is refused (none of
-which may reach the site). No test needs Podman or Docker, so they can't show how
+a new filter that gets in a program's way, a download that is refused, or a hostile
+commit (none of which may reach the site). No test needs Podman or Docker, so they can't show how
 the real ones behave: `deploy/seccomp/try.sh` does that for the filters, on the
 server. (One uses Podman where it is installed: whether the
 nightly download really is cut off, and ends when the script does, can't be tried
@@ -247,7 +247,9 @@ stride; a few things with a date on them still need a person:
 The pipeline is deliberately strict: if a source changes its format, or a value falls
 outside its sanity range, nothing of that download is used and the site keeps its last
 good data. Everything else is updated as usual, so a problem with the data never puts
-off a security update for nginx or the tunnel. The page announces old data itself:
+off a security update for nginx or the tunnel. Nor does a commit that is refused, or GitHub
+being offline: then the site's code stays as it is, and the log ends in `CODE NOT UPDATED`
+([more](deploy/README.md#the-daily-refresh)). The page announces old data itself:
 once its data is more than three days old (the job runs nightly, so at least three
 runs in a row have brought none), it shows a notice beside the results that its
 automatic update has probably stopped. The page can't ask the server anything, so the

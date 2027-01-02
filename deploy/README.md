@@ -189,7 +189,7 @@ no longer runs as root.
 
 `bin/webswr-update.sh` is the rootless counterpart of the repo-root `update.sh`:
 same `config.webswr` parsing and validation, same logging (start banner,
-`ABORTED` line with exit code, deployed commit + image ids), same fetch ordering
+closing line with exit code, deployed commit + image ids), same fetch ordering
 and symlink-guarded copy-back.
 It differs only where rootless requires it: there is no `chown`, and the data download
 gets its [separate user ID](#the-data-download-is-set-apart) from Podman. It refuses
@@ -214,7 +214,7 @@ run.
 
 ```sh
 tac ~/webswr/update.log | sed '/=== update run started/q' | tac   # only the latest run
-grep -hE '=== (OK|DATA|ABORTED)' $(ls -tr ~/webswr/logs/*.log) | tail -30 # one line per run
+grep -hE '=== (OK|ABORTED|.*NOT UPDATED)' $(ls -tr ~/webswr/logs/*.log) | tail -30 # one line per run
 ls ~/webswr/logs                                                  # earlier weeks
 ```
 
@@ -224,19 +224,31 @@ ls ~/webswr/logs                                                  # earlier week
 |---|---|
 | `=== OK …` | Everything is up to date: images, site code and data. |
 | `=== DATA NOT UPDATED (exit 3) …` | Images and site code are up to date, and nginx and the tunnel work. The data is still the last good one. A few lines further up, `!! THE DATA WAS NOT UPDATED:` says why. |
-| `=== ABORTED …` | The run stopped. The site and the tunnel run on what worked before, as the log says. If the data had failed as well, the line adds `and the data was not updated`. |
+| `=== CODE NOT UPDATED (exit 4) …` | New commits were refused or could not be had; the line says which. Images and data are up to date, and nginx and the tunnel work. The site's code is still that of the last commit that worked. **Look into this one**, above all if it says `a commit was refused` or `the history on GitHub was rewritten`. |
+| `=== CODE AND DATA NOT UPDATED (exit 5) …` | Both of the above. Only the images are up to date. |
+| `=== NGINX NOT UPDATED (exit 6) …` | The tunnel is up to date. nginx is not, and neither are the site's code and data, which are in the same image. The line says why, and adds `no new code` or `no new data` if that failed too. |
+| `=== TUNNEL NOT UPDATED (exit 7) …` | The other way round: nginx is up to date, with the site's code and data, except for what the line adds. |
+| `=== NGINX AND TUNNEL NOT UPDATED (exit 8) …` | Both of the above, each with its reason. |
+| `=== ABORTED …` | The run stopped at something that it can't work around, such as a full disk. Lines with `FATAL` or `Error` say what. The line adds what had not been updated by then, as in `and the code was not updated`. |
 
-`, with a WARNING (line above)` in one of the first two means what it says. systemd shows
-the job as failed after the last two (`systemctl --user --failed`), until a run succeeds.
+In the lines about nginx and the tunnel, `is back on the last image that worked` means that
+it runs, and **`it DOES NOT WORK` means that it is down**, so look at that one right away.
+`, with a WARNING (line above)` in any but the last means what it says. systemd shows the
+job as failed after all but the first (`systemctl --user --failed`), until a run succeeds.
 
 **A new image or filter has to prove itself.** A container can start on it and still
 not work, so the script keeps looking: the container has to stay up, and it has to
 do its job within a minute. For the site that means answering a request from
 another container; for the tunnel, reporting a connection to Cloudflare. If it
 doesn't, the last image and [filter](#the-system-call-filters) that worked are put
-back and checked in the same way, and the run ends in `ABORTED`. The site goes
-first, and the tunnel is left alone if the site fails. What to know about it:
+back and checked in the same way, and the last line of the log says `NGINX NOT UPDATED` or
+`TUNNEL NOT UPDATED`. What to know about it:
 
+- **nginx and the tunnel don't wait for each other.** Whatever goes wrong with one, the
+  other still gets its update, its check and its way back. That also goes for an image that
+  can't be downloaded or built: that container is then left alone and keeps running on what
+  it has. A download gets ten minutes, so a registry that never answers can't hold up the
+  other one either.
 - The log names the container and the reason, and prints its latest messages, each
   behind a `|` so that none can pass for a line of the run itself.
 - The last images that worked carry the name `last-good` (`podman images | grep
@@ -261,8 +273,9 @@ these is a reason to put off a security update, so nginx, the tunnel and new sig
 commits still go live, with the usual checks and the same way back. Nothing of the failed
 download is used. The new site image gets the data that the site has now, which the script
 takes from the last image that worked and checks again. If that data fails the check, is
-older than the repository's or doesn't exist yet, it takes the repository's, and if that
-fails too, the run ends in `ABORTED`. The log says which one it was:
+older than the repository's or doesn't exist yet, it takes the repository's. If that fails
+too, there is nothing to build the site with, so nginx stays as it is and only the tunnel is
+updated (`NGINX NOT UPDATED`). The log says which data it was:
 
 ```
 !! THE DATA WAS NOT UPDATED: the market data could not be downloaded, or was refused. …
@@ -273,11 +286,36 @@ data: 1871-2025, downloaded on 2026-12-30 (2 days ago), which the site had alrea
 A night or two of this is usually a source that is down. If the lines above name figures
 that changed, look at them: [Once a year](../README.md#once-a-year) says what to do.
 
-**If a commit fails the signature gate**, or GitHub can't be reached, the run stops before
-it changes anything, and the site keeps serving its last good build.
-
-In both cases the data keeps its date, so once it is more than three days old the page
+Data that isn't updated keeps its date, so once it is more than three days old the page
 itself shows a notice that its automatic update has probably stopped.
+
+**If only the code fails**, the rest goes on as well. That is so when a commit fails the
+[signature gate](#signed-commits-the-deploy-gate), the history was rewritten, GitHub can't
+be reached, or the list of trusted keys is missing or can't be relied on. None of the new
+commits is used for anything. nginx, the tunnel and the data are updated with the code that
+is live, with the usual checks and the same way back:
+
+```
+FATAL: commit 1f0c… is not signed -- refusing to deploy
+!! no new code in this run: a commit was refused. It goes on with the commit that is live, 634c…
+…
+!! THE CODE WAS NOT UPDATED: a commit was refused. The site stays on commit 634c…
+=== CODE NOT UPDATED (exit 4) 2027-01-02T05:04:11Z: a commit was refused; images and data are up to date ===
+```
+
+- **The page doesn't show this**, because its data is fresh. Only the log and systemd do.
+- **It stays that way** every night until the repository is in order again. A signed commit on
+  top of a refused one doesn't help; the refused one has to go.
+- **"The commit that is live"** is the last one with which the site was seen to work. The
+  script notes it in the checkout (`git -C ~/webswr/Trimor show-ref --verify refs/webswr/live`) and
+  takes its files from git's own store. Changes in the checkout that were never committed
+  aren't part of it.
+- **The run still stops** (`ABORTED`) if there is no such commit: before the first successful
+  run, or after the checkout was deleted or cloned anew. Then nothing here has passed the gate
+  and been seen to work, so there is nothing to go on with.
+- **A download of commits** gets three minutes and 64 MB, so that nobody can hold the run up
+  with one that never ends or fills the disk. This repository has about 2 MB. If your fork
+  has more, raise `ulimit -f` in both update scripts.
 
 Every run also logs how long ago the nginx base image was last rebuilt. That
 normally happens weekly, so once it is more than 30 days the line becomes a
@@ -287,7 +325,7 @@ itself carries on. The warning only goes to the log, because the public page is
 no place to announce it, so look now and then:
 
 ```sh
-grep -E 'base image|=== (OK|DATA|ABORTED)' ~/webswr/update.log | tail -2
+grep -E 'base image|=== (OK|ABORTED|.*NOT UPDATED)' ~/webswr/update.log | tail -2
 ```
 
 A commit by itself never changes the installed script, units or filters. When one
@@ -463,7 +501,7 @@ contains them has to be on the server already.
    `=== OK` (or `=== DATA NOT UPDATED`, which has nothing to do with the filters):
 
    ```sh
-   grep -E 'new system-call|running and working|FATAL|WARNING|=== (OK|DATA|ABORTED)' ~/webswr/update.log | tail -5
+   grep -E 'new system-call|running and working|FATAL|WARNING|=== (OK|ABORTED|.*NOT UPDATED)' ~/webswr/update.log | tail -5
    ```
 
 4. Check that they are in force. The first command should list the two `.json` files
@@ -571,9 +609,12 @@ On every run, before anything else is touched:
 - A first clone made by the updater is verified at its tip before it becomes
   the checkout.
 - A rewritten history (a force-push) is refused outright.
-- On any refusal the run aborts, `update.log` names the commit and the reason,
-  and the site keeps serving the last build that passed. A run with nothing new
-  to deploy still refreshes the market data and rebuilds as usual.
+- Only SSH signatures count. Git doesn't get to start another program on any other
+  kind, GitHub's own on commits from its web editor included.
+- On any refusal the checkout stays where it is, and `update.log` names the commit
+  and the reason. The run goes on [with the code that is live](#the-daily-refresh), so that
+  nginx and the tunnel still get their updates, and ends in `CODE NOT UPDATED`. A run with
+  nothing new to deploy refreshes the market data and rebuilds as usual.
 
 Setting it up has three parts: a signing key where you commit, a trust list on
 the server, and the gated update script. Steps marked **signing machine** run
@@ -698,7 +739,7 @@ predates the gate:
 
    ```sh
    systemctl --user start webswr-update.service
-   grep -E 'signed-commit gate|FATAL|=== (OK|DATA|ABORTED)' ~/webswr/update.log | tail -3
+   grep -E 'signed-commit gate|FATAL|=== (OK|ABORTED|.*NOT UPDATED)' ~/webswr/update.log | tail -3
    ```
 
    You want `signed-commit gate: no new commits; staying at …` followed by
@@ -718,8 +759,8 @@ as root before that run.
 
 ### If a run says FATAL
 
-The run stops and the site keeps serving the last build that passed. The
-`FATAL` line in `update.log` says why:
+The site keeps running on the last code that passed, and the last line says
+[how far the run got](#the-daily-refresh). The `FATAL` line in `update.log` says why:
 
 | Message | Fix |
 |---|---|
@@ -730,6 +771,16 @@ The run stops and the site keeps serving the last build that passed. The
 | `commit … is not signed` | That commit was made without signing (step 1), or in GitHub's web editor. |
 | `commit … is signed by a key that is not in …` | Signed, but not by a listed key. Check the line from step 2, or whose commit it is. |
 | `upstream no longer contains the deployed commit` | The history was rewritten (a force-push). Find out why before deploying anything. |
+| `GitHub could not be reached, or what it sent could not be stored` | The line above has git's own message. Look again after the next run. |
+| `the download from GitHub was cut off after 3 minutes` | The same, or somebody has pushed something very large. |
+| `the checkout's branch has no upstream to deploy from` | The branch was renamed or deleted on GitHub. If that wasn't you, treat it like rewritten history. |
+| `no commit from this checkout has been live yet` | The run stopped. Nothing has passed yet that it could go on with: fix what the line above it says. |
+
+**If you don't know a refused commit**, somebody else can push to your repository. Change
+your GitHub password, look through its sessions, tokens and deploy keys, and then take the
+commit out: `git push --force-with-lease` the last one you know. The server accepts that as
+long as the commit its checkout is on is still in the history, and the next run is a normal
+one again.
 
 ### Deploying a commit you didn't sign, on purpose
 
@@ -741,6 +792,9 @@ that point.
 cd ~/webswr/Trimor && git fetch && git log -p HEAD..@{u}   # read what you are accepting
 git merge --ff-only <commit>
 ```
+
+It goes live with the next run that gets through the gate. A run that doesn't, because
+GitHub is offline or yet another commit is refused, stays with the one that was live before.
 
 ## The tunnel token
 

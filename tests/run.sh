@@ -75,8 +75,8 @@ if python3 "$DIR/tests/deploy_parity.py"; then :; else fail=1; fi
 echo ""
 
 # Signed-commit gate: the nightly deploy must refuse unsigned and foreign-signed
-# commits. Runs the gate's exact text from both update scripts against real
-# throwaway repositories (needs git and ssh-keygen: both stock on macOS, and in the
+# commits, and come to an end whatever GitHub sends. Runs the gate's exact text from both
+# update scripts against real throwaway repositories (needs git and ssh-keygen: both stock on macOS, and in the
 # packages git and openssh-client on Linux).
 echo "== signed-commit gate (only commits signed by a trusted key deploy) =="
 if bash "$DIR/tests/signed_deploy_test.sh"; then :; else fail=1; fi
@@ -106,10 +106,12 @@ echo ""
 
 # Nightly runs, start to finish: a new image or filter that makes a container crash,
 # never answer or never connect must be replaced by the last one that worked, and the
-# log must say so. And whatever goes wrong with the data, nothing of it may reach the
-# site, while nginx and the tunnel still get their updates. Runs both update scripts as
-# they are, with stand-ins for podman and docker.
-echo "== nightly update runs (what doesn't work is taken back, refused data never published) =="
+# log must say so. Whatever goes wrong with nginx or its image, the tunnel still gets its
+# update, and the other way round. And whatever goes wrong with the data, nothing of it may reach the
+# site, while nginx and the tunnel still get their updates. The same goes for the code: of a
+# commit that is refused, hostile ones here, nothing may be built, published or run. Runs
+# both update scripts as they are, with stand-ins for podman and docker.
+echo "== nightly update runs (what doesn't work is taken back, what is refused is never used) =="
 if bash "$DIR/tests/update_run_test.sh"; then :; else fail=1; fi
 echo ""
 

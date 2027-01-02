@@ -16,8 +16,9 @@ Type=oneshot
 # The updater reads this instead of guessing where the webroot is.
 Environment=WEBSWR_BASE=%h/webswr
 ExecStart=%h/.local/bin/webswr-update.sh
-# Data fetches plus an image build; generous but not unbounded.
-TimeoutStartSec=1800
+# Each step has a time limit of its own. This one is longer than all of those together, so
+# that a step that hangs can't keep a later one from its turn.
+TimeoutStartSec=5400
 # If a download uses up the memory, the kernel ends that one program. By default systemd
 # would then end the whole job, and nginx and the tunnel would not be updated.
 OOMPolicy=continue

@@ -6,8 +6,10 @@
 # (set -e) and the running container keeps serving last-known-good. Each container
 # then has to prove that it works on its new image; if it can't, the image it ran
 # before is put back (see "going live" below), and so is its system-call filter if
-# that is new. Only the data may fail: then the run goes on with the data the site has,
-# so that nginx and the tunnel get their updates, and the log ends in DATA NOT UPDATED.
+# that is new. Some things may fail without ending the run. Without new code or new
+# data it goes on with the commit or the data that is live, so that nginx and the tunnel
+# get their updates all the same. And those two don't wait for each other: if one can't
+# be updated, the other still is. The last line of the log then says what was NOT UPDATED.
 # The braces make bash parse the whole file before executing any of it, so the
 # cp below replacing this script mid-run can't corrupt this run.
 #
@@ -127,8 +129,11 @@ open_log
 # left of a job as soon as the main script is done.
 exec > >(trap '' INT TERM; plain_text | tee -a "$LOG") 2>&1
 echo "=== update run started $(date -u +%FT%TZ) ==="
+NO_CODE=""   # why this run has no new code, if it could not be brought up to date
 NO_DATA=""   # why this run has no new data, if it has none
-trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ)${NO_DATA:+, and the data was not updated} ==="' ERR
+NO_SITE=""   # why nginx, in the site's image, was not updated, if it wasn't
+NO_TUNNEL="" # the same for the tunnel
+trap 'echo "=== ABORTED (exit $?) $(date -u +%FT%TZ)${NO_CODE:+, and the code was not updated}${NO_DATA:+, and the data was not updated}${NO_SITE:+, and nginx was not updated}${NO_TUNNEL:+, and the tunnel was not updated} ==="' ERR
 
 CHECKOUT="$BASE/$CHECKOUT_DIR"
 
@@ -150,8 +155,8 @@ git() { command git -c safe.directory="$CHECKOUT" "$@"; }
 #
 # The trust list (allowed_signers, one key per line) lives OUTSIDE the webroot
 # and the checkout, so no commit -- signed or not -- can edit it. Every check
-# runs BEFORE the checkout moves: any doubt aborts the run, and the site keeps
-# serving the last build that passed.
+# runs BEFORE the checkout moves: any doubt leaves it where it is, and the run goes
+# on with the commit that is live (see "the code to deploy" below).
 
 # check_signers FILE -- refuse to deploy without a trust list we can rely on.
 check_signers() {
@@ -193,14 +198,17 @@ check_signers() {
 # verify_commits FILE COMMIT... -- fail unless EVERY commit carries a valid
 # signature from a key listed in FILE. Current git already refuses a good
 # signature from an unlisted key; minTrustLevel=fully insists on a listed one
-# whatever this git version's defaults or a host-wide setting say.
+# whatever this git version's defaults or a host-wide setting say. Only SSH
+# signatures count: for the other two kinds, git would start gpg or gpgsm on what a
+# stranger wrote, and those can go by keys that aren't in FILE, or keep the run waiting.
 verify_commits() {
   local f="$1" c why
+  local only_ssh=(-c gpg.openpgp.program=false -c gpg.x509.program=false)
   shift
   for c in "$@"; do
     if ! git -c gpg.ssh.allowedSignersFile="$f" -c gpg.minTrustLevel=fully \
-         verify-commit "$c" >/dev/null 2>&1; then
-      case "$(git -c gpg.ssh.allowedSignersFile="$f" log -1 --format='%G?' "$c")" in
+         "${only_ssh[@]}" verify-commit "$c" >/dev/null 2>&1; then
+      case "$(git -c gpg.ssh.allowedSignersFile="$f" "${only_ssh[@]}" log -1 --format='%G?' "$c")" in
         N) why="is not signed" ;;
         U) why="is signed by a key that is not in $f" ;;
         B) why="has a BAD signature (changed after it was signed?)" ;;
@@ -213,42 +221,65 @@ verify_commits() {
   done
 }
 
+# from_github GIT-ARGUMENTS... -- run a git command that downloads commits, for three
+# minutes at most and up to 64 MB (the whole repository has about 2). Nothing is verified
+# yet at this point, and nginx and the tunnel are waiting for their updates: a server that
+# never finishes its answer, or somebody who pushes enough to fill the disk, must not keep
+# those away. (unpackLimit: it all arrives in one file, so that the limit covers it.)
+from_github() {
+  local rc=0
+  (
+    trap '' XFSZ
+    ulimit -f 65536 || exit 1
+    GIT_TERMINAL_PROMPT=0 timeout -k 10 180 git -c safe.directory="$PWD" -c fetch.unpackLimit=1 "$@"
+  ) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    124|137) echo "FATAL: the download from GitHub was cut off after 3 minutes" >&2 ;;
+    *) echo "FATAL: GitHub could not be reached, or what it sent could not be stored (git says more above)" >&2 ;;
+  esac
+  return 1
+}
+
 # sync_verified_checkout REPO_URL DIR FILE -- move the checkout DIR up to its
 # upstream ONLY if every commit that adds is signed by a key in FILE; otherwise
-# leave it exactly where it was and fail. Every step is checked explicitly
-# rather than left to set -e, which bash silently switches off inside a
-# function called from if/&&/|| -- a gate must not depend on how it is called.
+# leave it exactly where it was and fail: 1 if a commit was refused, 2 if nothing could
+# be downloaded, 3 if the history was rewritten, 4 if the checkout itself is the trouble.
+# Every step is checked explicitly rather than left to set -e, which bash silently
+# switches off inside a function called from if/&&/|| -- a gate must not depend on how
+# it is called.
 sync_verified_checkout() {
   local url="$1" dir="$2" f="$3"
   if [ ! -d "$dir/.git" ]; then
     # First run: clone beside DIR and verify the tip before it can become the
     # checkout. A refused clone -- or a run killed halfway -- must never be
     # mistaken next time for a baseline that was already deployed.
-    rm -rf "$dir.unverified" || return 1
-    git clone --quiet "$url" "$dir.unverified" || return 1
+    rm -rf "$dir.unverified" || return 4
+    from_github clone --quiet "$url" "$dir.unverified" || { rm -rf "$dir.unverified"; return 2; }
     if ! (cd "$dir.unverified" && verify_commits "$f" HEAD); then
       rm -rf "$dir.unverified"
       return 1
     fi
-    mv "$dir.unverified" "$dir" || return 1
+    mv "$dir.unverified" "$dir" || return 4
     echo "signed-commit gate: first clone, tip $(git -C "$dir" rev-parse --short HEAD) verified"
     return 0
   fi
   (
-    cd "$dir" || exit 1
-    git fetch --quiet || exit 1
+    cd "$dir" || exit 4
+    # --prune: if the branch is gone from GitHub, that must not look like "no new commits".
+    from_github fetch --quiet --prune || { rm -f .git/objects/pack/tmp_*; exit 2; }
     new="$(git rev-parse --verify --quiet '@{upstream}^{commit}')" || {
-      echo "FATAL: the checkout's branch has no upstream to deploy from" >&2; exit 1; }
+      echo "FATAL: the checkout's branch has no upstream to deploy from -- was it renamed or deleted on GitHub?" >&2; exit 4; }
     # A rewritten history (a force-push, or commits made in the checkout) is
     # refused outright rather than reconciled: it needs a human to look at it.
     git merge-base --is-ancestor HEAD "$new" || {
       echo "FATAL: upstream no longer contains the deployed commit $(git rev-parse --short HEAD) -- refusing rewritten history" >&2
-      exit 1; }
+      exit 3; }
     # Every commit since the deployed one, not just the tip: a foreign commit
     # stays refused even after a signed commit lands on top of it.
-    commits="$(git rev-list "HEAD..$new")" || exit 1
+    commits="$(git rev-list "HEAD..$new")" || exit 4
     verify_commits "$f" $commits || exit 1
-    git merge --ff-only --quiet "$new" || exit 1
+    git merge --ff-only --quiet "$new" || exit 4
     set -- $commits
     if [ $# -eq 0 ]; then
       echo "signed-commit gate: no new commits; staying at $(git rev-parse --short HEAD)"
@@ -258,6 +289,68 @@ sync_verified_checkout() {
   )
 }
 # <<< signed-commit gate ------------------------------------------------------
+
+# >>> the code to deploy ------------------------------------------------------
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the gate above:
+# deploy_parity.py compares the two copies, and update_run_test.sh runs both scripts
+# against hostile repositories.
+#
+# Why: nginx and cloudflared need their security updates every night, whatever happens
+# to the code. A commit that is refused, GitHub being offline or a trust list that can't
+# be used keep new code out, and nothing more: the run goes on with the commit that is
+# live.
+#
+# That is not simply "what is in the checkout". It is the last commit with which the site
+# was seen to work. This script notes it in the checkout, as LIVE_REF, and takes it from
+# git's own store into a folder of its own, because a merge that was cut off can leave
+# the checkout's files half changed. LIVE_REF is looked up by its exact name. (`git
+# rev-parse` would also take a tag of that name, and whoever can push can make tags.)
+#
+# Without such a commit there is nothing to trust, so the run ends there. That is so on a
+# first install, or if the checkout was deleted or made anew.
+LIVE_REF=refs/webswr/live
+CODE=""      # the folder that this run takes the code from
+COMMIT=""    # the commit that is in there
+
+# get_code -- bring the checkout up to date, through the gate. If that can't be done, that
+# is an error, and WHY says in a few words what it was. (Every step is checked explicitly:
+# bash ignores set -e in a function called from `if`.)
+get_code() {
+  local rc=0
+  WHY="the list of trusted keys can't be used"
+  check_signers "$SIGNERS" || return 1
+  sync_verified_checkout "$REPO_URL" "$CHECKOUT" "$SIGNERS" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) WHY="the new commits could not be downloaded" ;;
+    3) WHY="the history on GitHub was rewritten" ;;
+    4) WHY="the checkout could not be brought up to date" ;;
+    *) WHY="a commit was refused" ;;
+  esac
+  return 1
+}
+
+# live_code -- for a run without new code: take the commit that is live from the checkout.
+live_code() {
+  COMMIT="$(git -C "$CHECKOUT" show-ref --verify --hash "$LIVE_REF" 2>/dev/null)" || {
+    echo "FATAL: no commit from this checkout has been live yet, so there is nothing to go on with" >&2
+    return 1
+  }
+  CODE="$BASE/.live-code"
+  rm -rf "$CODE" && mkdir -m 700 "$CODE" &&
+    (set -o pipefail; git -C "$CHECKOUT" archive "$COMMIT" | tar -xf - -C "$CODE") || {
+    echo "FATAL: the live commit $COMMIT could not be taken from the checkout" >&2
+    return 1
+  }
+}
+clear_code() { rm -rf "$BASE/.live-code" || true; }
+
+# note_live -- the site works with COMMIT, so a later run may go back to it.
+note_live() {
+  git -C "$CHECKOUT" update-ref "$LIVE_REF" "$COMMIT" ||
+    echo "!! could not note down that $COMMIT is live, so a run without new code would use an older one, or stop" >&2
+}
+# <<< the code to deploy ------------------------------------------------------
 
 # >>> base-image age check ----------------------------------------------------
 # Byte-identical in update.sh and deploy/bin/webswr-update.sh, like the gate
@@ -314,7 +407,8 @@ print((datetime.datetime.now(datetime.timezone.utc).date() - built).days, built)
 # never reach Cloudflare, or need a system call that its filter (deploy/seccomp/)
 # refuses. A new filter can go wrong in the same ways. So each container has to
 # prove itself on whatever is new. If it can't, the last image and filter that
-# worked are put back and the run fails.
+# worked are put back, and the log ends in NGINX NOT UPDATED or TUNNEL NOT UPDATED. The
+# two don't depend on each other: whatever happens to one, the other still gets its turn.
 #
 # "Part" below means one of the two containers, by the name systemd or compose
 # knows it under. The script itself supplies start_part, part_id (prints the ID of
@@ -396,10 +490,11 @@ works() {
 
 # put_live ENGINE PART IMAGE LAST_GOOD FILTER PROBE -- start PART on IMAGE, with the
 # system-call filter in the file FILTER. If it doesn't work, put back what it ran on
-# before, start that, and return an error: the name IMAGE goes to LAST_GOOD, and
-# FILTER.before becomes FILTER again. (FILTER.before exists only while a new filter
-# has yet to prove itself.) Both go back at once, because those two are known to
-# work together, and a site that is down shouldn't wait for a second attempt.
+# before, start that, and return an error, with WHY saying in a few words how it ended:
+# the name IMAGE goes to LAST_GOOD, and FILTER.before becomes FILTER again.
+# (FILTER.before exists only while a new filter has yet to prove itself.) Both go back at
+# once, because those two are known to work together, and a site that is down shouldn't
+# wait for a second attempt.
 put_live() {
   local back="" new="the new one does not work"
   if start_part "$2" && works "$1" "$2" "$6"; then
@@ -415,10 +510,13 @@ put_live() {
     if [ -n "$back" ]; then back="image and filter" new="one of the new ones does not work"; else back="filter"; fi
   fi
   if [ -z "$back" ]; then
+    WHY="it DOES NOT WORK, and there is no earlier image to go back to"
     echo "FATAL: $2 does not work, and there is no earlier image to go back to" >&2
   elif start_part "$2" && works "$1" "$2" "$6"; then
+    WHY="it did not work, and is back on the last $back that worked"
     echo "FATAL: $2 is running again on the last $back that worked; $new" >&2
   else
+    WHY="it DOES NOT WORK, not on the earlier $back either"
     echo "FATAL: $2 does not work on the earlier $back either, so that is not the cause -- look at its settings and the network" >&2
   fi
   return 1
@@ -427,22 +525,29 @@ put_live() {
 
 # The trust list sits with root's other config, outside the webroot.
 SIGNERS="$HOME/.config/webswr/allowed_signers"
-check_signers "$SIGNERS"
-sync_verified_checkout "$REPO_URL" "$CHECKOUT" "$SIGNERS"
+clear_code   # should an earlier run have been cut off
+if get_code; then
+  CODE="$CHECKOUT"
+  COMMIT="$(git -C "$CHECKOUT" rev-parse --verify HEAD)"
+else
+  NO_CODE="$WHY"
+  live_code
+  echo "!! no new code in this run: $NO_CODE. It goes on with the commit that is live, $COMMIT." >&2
+fi
 
 cd "$BASE"
 # Compose reads the system-call filters from the webroot, so the copy below puts a
 # changed one in place. Set the one in use aside until the new one has proved itself
 # (see "going live" above).
 for f in deploy/seccomp/nginx.json deploy/seccomp/tunnel.json; do
-  if [ -s "$f" ] && ! cmp -s "$f" "$CHECKOUT_DIR/$f"; then
+  if [ -s "$f" ] && ! cmp -s "$f" "$CODE/$f"; then
     echo "this run brings a new system-call filter: $f"
     [ -e "$f.before" ] || mv "$f" "$f.before"
   fi
 done
 rm -rf css data index.html js tools tests
-cp -r "$CHECKOUT_DIR"/* "$BASE/"
-cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
+cp -r "$CODE"/* "$BASE/"
+cp "$CODE/.dockerignore" "$BASE/"   # glob above skips dotfiles
 
 # Refresh live data. If a source is offline, a validation guard trips, or anything else
 # goes wrong with the data, the run goes on with the data the site has now: nginx and
@@ -466,7 +571,7 @@ cp "$CHECKOUT_DIR/.dockerignore" "$BASE/"   # glob above skips dotfiles
 # Nor do they get anything of this script's environment. And should this script be ended
 # in the middle, so are they: --pdeathsig=KILL has the kernel see to that.
 apart() {
-  setpriv --pdeathsig=KILL python3 -I "$CHECKOUT/tools/set_apart.py" "$FETCH_UID" \
+  setpriv --pdeathsig=KILL python3 -I "$CODE/tools/set_apart.py" "$FETCH_UID" \
     setpriv --reuid="$FETCH_UID" --regid="$FETCH_UID" --clear-groups \
     --no-new-privs --bounding-set=-all --inh-caps=-all --pdeathsig=keep \
     env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$FETCHDIR/run" LC_ALL=C.UTF-8 "$@"
@@ -483,7 +588,7 @@ clear_download() {
   rm -rf "$FETCHDIR" || true
   FETCHDIR=""
 }
-trap clear_download EXIT   # however this run ends
+trap 'clear_download; clear_code' EXIT   # however this run ends
 
 # get_data -- download the data, check it, and put it in the webroot. If anything goes
 # wrong, that is an error, and WHY says in a few words what it was. (Every step is checked
@@ -536,7 +641,7 @@ take_data() {
   # that too, but not if somebody has taken it over. (This is the checkout's own, signed
   # copy of the check.) What it reports is logged beside the closing line, where it
   # can't scroll away.
-  DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$out")" || return 1
+  DATA_REPORT="$(python3 -I "$CODE/tools/only_data.py" "$out")" || return 1
   for f in $DATA_FILES; do cp "$out/$f" "$BASE/$f" || return 1; done
 }
 
@@ -545,20 +650,20 @@ take_data() {
 # tunnel get their updates all the same, and the page keeps the date of its data, so it
 # says so itself once that is too old. This data goes through the same check again. If
 # it doesn't pass, or the repository has newer, the repository's copy is used, which came
-# with a signed commit. If that fails as well, the run ends here.
-# (Call it by itself, not from `if` or `||`, or set -e is off in here.)
+# with a signed commit. If that fails as well, that is an error: there is nothing that the
+# site could be built with. (Every step is checked explicitly, as in take_data.)
 last_good_data() {
   local f live="$BASE/.live-data"
-  for f in $DATA_FILES; do cp "$CHECKOUT/$f" "$BASE/$f"; done   # take_data may have got half-way
+  for f in $DATA_FILES; do cp "$CODE/$f" "$BASE/$f" || return 1; done   # take_data may have got half-way
   rm -rf "$live"
-  mkdir -m 700 "$live" "$live/js"
-  if site_data "$1" "$2" "$live" && DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$live" site)"; then
-    for f in js/market-data.js js/cape-data.js; do cp "$live/$f" "$BASE/$f"; done
+  mkdir -m 700 "$live" "$live/js" || return 1
+  if site_data "$1" "$2" "$live" && DATA_REPORT="$(python3 -I "$CODE/tools/only_data.py" "$live" site)"; then
+    for f in js/market-data.js js/cape-data.js; do cp "$live/$f" "$BASE/$f" || return 1; done
   else
     echo "!! using the data in the repository instead of what the site has now" >&2
-    DATA_REPORT="$(python3 -I "$CHECKOUT/tools/only_data.py" "$CHECKOUT" repository)"
+    DATA_REPORT="$(python3 -I "$CODE/tools/only_data.py" "$CODE" repository)" || return 1
   fi
-  rm -rf "$live"
+  rm -rf "$live" || true
 }
 
 # site_data ENGINE IMAGE DIR -- copy the two data files out of IMAGE, by way of a container
@@ -585,13 +690,6 @@ chmod 600 .env
 chown -R root:root update.sh docker-compose.yaml Dockerfile deploy logs   # deploy/ holds the filters compose reads
 chown -R root:root "$CHECKOUT_DIR"
 
-# Refresh images and rebuild on the freshly-pulled base while the old
-# containers keep serving; a failed pull aborts here (set -e) with the
-# running site untouched. Without --pull the cached nginx/cloudflared bases
-# would never update again (no CVE fixes, and Cloudflare eventually drops
-# old cloudflared versions). Prune only after the new containers are up --
-# pruning first could leave zero images to fall back on.
-#
 # What "going live" above needs to know about compose. Make a new container every
 # time: of a filter file, compose compares only the name, so left to itself it
 # would keep a container running with the file's old contents.
@@ -600,7 +698,10 @@ part_id() { docker compose ps -q "$1"; }
 show_part() { docker compose logs --no-color --tail 20 "$1"; }
 SITE_FILTER="$BASE/deploy/seccomp/nginx.json"
 TUNNEL_FILTER="$BASE/deploy/seccomp/tunnel.json"
+# (The check of the site runs under the tunnel's filter. A new one of those hasn't proved
+# itself yet, and if it is a bad one, that must not count against the site.)
 CHECK_LIMITS=(--security-opt "seccomp=$TUNNEL_FILTER")
+if [ -s "$TUNNEL_FILTER.before" ]; then CHECK_LIMITS=(--security-opt "seccomp=$TUNNEL_FILTER.before"); fi
 
 # The image to go back to is the one each container runs now. Kept by ID: the pull
 # and the build give its name to the new image, and a second name of its own would
@@ -610,45 +711,80 @@ SITE_GOOD="$(docker inspect -f '{{.Image}}' "$STACK_NAME" 2>/dev/null || true)"
 TUNNEL_GOOD="$(docker inspect -f '{{.Image}}' "cloudflared-tunnel-$STACK_NAME" 2>/dev/null || true)"
 SITE_IMAGE="$(docker compose config --images website)"
 TUNNEL_IMAGE="$(docker compose config --images cloudflare_tunnel)"
-if [ -n "$NO_DATA" ]; then last_good_data docker "$SITE_GOOD"; fi
 
-docker compose pull
-docker compose build --pull
+# Refresh images and rebuild on the freshly-pulled base while the old
+# containers keep serving. (`pull` is for the tunnel's image; the site's is built.)
+# Without --pull the cached nginx base would never update again: no CVE fixes.
+#
+# nginx (in the site's image) and the tunnel each get their update, their check and, if
+# need be, their last good image, whatever happens to the other. If a new image can't be
+# had, that container is left alone and keeps serving. The time limits are there so that
+# a registry that never answers can't hold up the other one.
+timeout -k 10 600 docker compose pull || NO_TUNNEL="its new image could not be downloaded"
+if [ -n "$NO_DATA" ] && ! last_good_data docker "$SITE_GOOD"; then
+  NO_SITE="there is no data to build its new image with"
+elif ! timeout -k 10 600 docker compose build --pull; then
+  NO_SITE="its new image could not be built"
+fi
 
-# The site first. If it had to go back to what it ran on before, the run ends here
-# and the tunnel is left alone.
-put_live docker website "$SITE_IMAGE" "$SITE_GOOD" "$SITE_FILTER" site_answers
-TUNNEL_OK=yes
-put_live docker cloudflare_tunnel "$TUNNEL_IMAGE" "$TUNNEL_GOOD" "$TUNNEL_FILTER" tunnel_connected || TUNNEL_OK=no
+if [ -z "$NO_SITE" ]; then
+  if put_live docker website "$SITE_IMAGE" "$SITE_GOOD" "$SITE_FILTER" site_answers; then
+    note_live
+  else NO_SITE="$WHY"; fi
+fi
+if [ -z "$NO_TUNNEL" ]; then
+  put_live docker cloudflare_tunnel "$TUNNEL_IMAGE" "$TUNNEL_GOOD" "$TUNNEL_FILTER" tunnel_connected || NO_TUNNEL="$WHY"
+fi
 
 # Forensic record: what exactly is deployed right now (git commit + the image
 # ids the containers were created from). With the start/OK banners this makes
 # the log a verifiable timeline of every change that reached production.
-echo "deployed commit: $(git -C "$CHECKOUT" rev-parse HEAD)"
+if [ -z "$NO_SITE" ]; then echo "deployed commit: $COMMIT"; else echo "deployed commit: none in this run"; fi
 docker compose images
-if [ "$TUNNEL_OK" = no ]; then
-  echo "the site itself is up to date; only the tunnel is not (see FATAL above)" >&2
-  false   # not `exit 1`: a failing command also logs the ABORTED line
-fi
 # How old is the nginx underneath? Read it before the prune can delete the base
 # image; it is logged last, beside the closing line, where it can't scroll away.
 # Docker's builder doesn't list the base images it uses, so fetch it by name.
 BASE_IMAGE="$(base_image "$BASE/Dockerfile")"
-docker pull --quiet "$BASE_IMAGE" >/dev/null || true
+timeout -k 10 600 docker pull --quiet "$BASE_IMAGE" >/dev/null || true
 BASE_REPORT="$(base_image_report docker "$BASE_IMAGE")"
 
-docker system prune -f -a
+# Prune LAST, once the new containers are up -- pruning first could leave zero images to
+# fall back on -- and not at all if one of the two could not be updated.
+if [ -z "$NO_SITE$NO_TUNNEL" ]; then docker system prune -f -a; fi
 
 # >>> closing lines -----------------------------------------------------------
-# Byte-identical in update.sh and deploy/bin/webswr-update.sh. A run without new data has
-# a closing line of its own and an exit code of its own, so that nobody takes it for a
-# good one. (`exit 3`, not a failing command: that would log the ABORTED line.)
+# Byte-identical in update.sh and deploy/bin/webswr-update.sh. A run in which nginx, the
+# tunnel, the code or the data was not updated has a closing line and an exit code of its
+# own, so that nobody takes it for a good one. (`exit`, not a failing command: that would
+# log the ABORTED line.) What is said about the data and the base image is about the site's
+# new image, so it is left out if that is not in use.
+[ -z "$NO_SITE" ] || echo "!! NGINX WAS NOT UPDATED: $NO_SITE. The site's code and data are in the same image, so they weren't either. Lines with FATAL or Error further up say more."
+[ -z "$NO_TUNNEL" ] || echo "!! THE TUNNEL WAS NOT UPDATED: $NO_TUNNEL. Lines with FATAL or Error further up say more."
+[ -z "$NO_CODE" ] || echo "!! THE CODE WAS NOT UPDATED: $NO_CODE. The site stays on commit $COMMIT. Lines with FATAL further up say more."
 [ -z "$NO_DATA" ] || echo "!! THE DATA WAS NOT UPDATED: $NO_DATA. Lines with FATAL or [FAIL] further up say more."
-echo "$DATA_REPORT"
-echo "$BASE_REPORT"
+if [ -z "$NO_SITE" ]; then
+  echo "$DATA_REPORT"
+  echo "$BASE_REPORT"
+else BASE_REPORT=""; fi
 printf '%s' "$NOT_CHECKED"
 case "$NOT_CHECKED$BASE_REPORT" in WARNING*) WARNED=", with a WARNING (line above)" ;; *) WARNED="" ;; esac
-if [ -n "$NO_DATA" ]; then
+ALSO="${NO_CODE:+; no new code: $NO_CODE}${NO_DATA:+; no new data}"
+if [ -n "$NO_SITE" ] && [ -n "$NO_TUNNEL" ]; then
+  echo "=== NGINX AND TUNNEL NOT UPDATED (exit 8) $(date -u +%FT%TZ): nginx: $NO_SITE; the tunnel: $NO_TUNNEL$ALSO$WARNED ==="
+  exit 8
+elif [ -n "$NO_SITE" ]; then
+  echo "=== NGINX NOT UPDATED (exit 6) $(date -u +%FT%TZ): $NO_SITE; the tunnel is up to date$ALSO$WARNED ==="
+  exit 6
+elif [ -n "$NO_TUNNEL" ]; then
+  echo "=== TUNNEL NOT UPDATED (exit 7) $(date -u +%FT%TZ): $NO_TUNNEL; nginx is up to date$ALSO$WARNED ==="
+  exit 7
+elif [ -n "$NO_CODE" ] && [ -n "$NO_DATA" ]; then
+  echo "=== CODE AND DATA NOT UPDATED (exit 5) $(date -u +%FT%TZ): $NO_CODE; only the images are up to date$WARNED ==="
+  exit 5
+elif [ -n "$NO_CODE" ]; then
+  echo "=== CODE NOT UPDATED (exit 4) $(date -u +%FT%TZ): $NO_CODE; images and data are up to date$WARNED ==="
+  exit 4
+elif [ -n "$NO_DATA" ]; then
   echo "=== DATA NOT UPDATED (exit 3) $(date -u +%FT%TZ); images and site code are up to date$WARNED ==="
   exit 3
 fi

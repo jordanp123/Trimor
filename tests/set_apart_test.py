@@ -111,10 +111,11 @@ time.sleep(0.2)
     with open(os.path.join(os.path.dirname(TOOL), os.pardir, "update.sh"), encoding="utf-8") as fh:
         text = fh.read()
     lines = [re.search(r"^%s.*?%s\n" % edges, text, re.M | re.S) for edges in
-             ((r"apart\(\) \{", r"^\}"), (r"end_apart\(\) \{", r"\}"), (r"clear_download\(\) \{", r"^\}"), (r"trap clear_download", r"EXIT[^\n]*"))]
+             ((r"apart\(\) \{", r"^\}"), (r"end_apart\(\) \{", r"\}"), (r"clear_download\(\) \{", r"^\}"), (r"clear_code\(\) \{", r"\}"),
+              (r"trap 'clear_download; clear_code'", r"EXIT[^\n]*"))]
     check(all(lines), "update.sh's own lines for it are found")
     script = """
-set -eEu; export SECRET=1; CHECKOUT=$1 FETCH_UID=%s FETCHDIR=$2; echo $$ > "$2.pid"
+set -eEu; export SECRET=1; CODE=$1 BASE=$2.base FETCH_UID=%s FETCHDIR=$2; echo $$ > "$2.pid"
 """ % ID + "".join(m.group(0) for m in lines if m) + """
 if [ "$3" = env ]; then apart python3 -I -c 'import os; print(sorted(os.environ.items()))'; exit; fi
 apart python3 -I -c 'if True:
@@ -153,10 +154,8 @@ apart python3 -I -c 'if True:
     # A download that never ends, with a limit of 2 seconds instead of 8 minutes.
     with open(TOOL, encoding="utf-8") as fh:
         text = fh.read()
-    with open(os.path.join(os.path.dirname(TOOL), os.pardir, "deploy", "systemd", "webswr-update.service"), encoding="utf-8") as fh:
-        whole = int(re.search(r"^TimeoutStartSec=(\d+)$", fh.read(), re.M).group(1))
     limit = re.search(r"^SECONDS = (\d+) \* 60$", text, re.M)
-    check(limit and 2 * 60 * int(limit.group(1)) < whole - 600, "two downloads that never end leave 10 minutes of the job's time for the rest")
+    check(limit, "a download has a time limit")   # (deploy_parity.py adds up all of them)
     with tempfile.TemporaryDirectory() as d:
         os.chmod(d, 0o777)
         quick, still = os.path.join(d, "quick.py"), os.path.join(d, "still")

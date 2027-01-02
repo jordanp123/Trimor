@@ -206,11 +206,27 @@ checkout, so no commit can edit it, and the script refuses one that another
 user could write. A stolen GitHub login can push code but cannot sign it. Every
 commit since the deployed one must verify, not just the tip, so a foreign commit
 stays refused after a signed one lands on top of it; a first clone is verified
-before it becomes the checkout; a force-pushed history is refused outright; and
-any refusal aborts the run with the site still serving the last build that
-passed. `tests/signed_deploy_test.sh` runs the gate's exact code against real
+before it becomes the checkout; and a force-pushed history is refused outright.
+Only SSH signatures count, so git never starts another program on what a stranger
+wrote. `tests/signed_deploy_test.sh` runs the gate's exact code against real
 signed, unsigned and foreign-signed commits. Setup: "Signed commits" in
 `deploy/README.md`.
+
+**A refused commit doesn't hold up security updates, and gets nowhere by that.** Whoever can
+push could otherwise keep nginx and cloudflared on old versions with a single unsigned
+commit. So if the gate refuses, GitHub can't be reached or the trust list can't be relied
+on, the run goes on with the code that is live: both images and the data are updated, with
+the usual checks. That code is the last commit with which the site was seen to work. The
+script notes it under a name of its own in the checkout, which a push can't reach, and looks
+it up by exactly that name (a tag can be called the same). It takes the files from git's
+store into an empty folder, and the build, the download scripts and the checks of the data
+all come from there. Nothing that was downloaded that night is in it, and the checkout
+doesn't move, so the same commit is refused again the next night, whatever lies on top of it.
+The download itself is limited to three minutes and 64 MB, because it happens before
+anything is verified. The log's last line says `CODE NOT UPDATED` and why, and the job counts
+as failed. The page shows nothing, since its data is fresh. If nothing from this checkout has
+been live yet, as on a first install, the run stops instead. `tests/update_run_test.sh` tries
+this with commits that change every file a deployment uses.
 
 **The data download is set apart.** The download scripts parse what other people's
 servers send, so a flaw in that parsing must not open up the rest. Both update scripts
@@ -241,8 +257,7 @@ live. The new image then gets the data of the last one that worked, which passes
 `tools/only_data.py` again, or the signed repository's if that is newer or the site's
 fails. The log's last line says `DATA NOT UPDATED` instead of `OK` and the job counts as
 failed, so this can't pass for a full success, and the data keeps its date, so the page
-still says so once it is more than three days old. Only the data gets this treatment: a
-commit that isn't signed by a trusted key stops the run before anything is changed.
+still says so once it is more than three days old.
 
 **A base image that stops being updated is reported.** The nightly rebuild pulls
 the nginx image afresh, but that brings security fixes only while its publisher
@@ -291,11 +306,13 @@ network, and in `INPUT` for the server itself.
 and a new one can start and still not work, as can a program with a new filter. So
 each container has to stay up on it and do its job (the site answers, the tunnel
 reports a connection) within a minute. Otherwise the last image and filter that
-worked are put back and the run ends in `ABORTED`. A restart of the server starts the
+worked are put back, and the log and the exit status say which of the two was not
+updated. Neither holds the other back: whether an image can't be downloaded, can't be
+built or doesn't work, the other one still gets its update. A restart of the server starts the
 images that passed, and builds or downloads nothing. The container that asks the site
 for a page runs the image on trial, so it is locked in like the others and gets 30
 seconds. `tests/update_run_test.sh` runs both update scripts from start to finish
-through more than 50 situations, with stand-ins for Podman and Docker.
+through more than 100 situations, with stand-ins for Podman and Docker.
 
 **What an image says or asks for is not trusted either.** The log of a run quotes a
 container that doesn't work. Such text is cut short, stripped of control characters
